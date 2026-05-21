@@ -27,6 +27,7 @@ from evolution.core.external_importers import (
     _is_relevant_to_skill,
     _parse_scoring_json,
     _parse_copilot_events,
+    _parse_claude_code_session,
     _read_copilot_workspace,
     _load_skill_text,
     _validate_eval_example,
@@ -264,7 +265,7 @@ class TestClaudeCodeImporter:
         )
 
         with patch.object(ClaudeCodeImporter, "HISTORY_PATH", history):
-            messages = ClaudeCodeImporter.extract_messages()
+            messages = ClaudeCodeImporter.extract_messages(source="history")
 
         # 1 valid message (second too short, third has secret)
         assert len(messages) == 1
@@ -274,7 +275,7 @@ class TestClaudeCodeImporter:
 
     def test_handles_missing_file(self, tmp_path):
         with patch.object(ClaudeCodeImporter, "HISTORY_PATH", tmp_path / "nonexistent.jsonl"):
-            messages = ClaudeCodeImporter.extract_messages()
+            messages = ClaudeCodeImporter.extract_messages(source="history")
         assert messages == []
 
     def test_respects_limit(self, tmp_path):
@@ -286,7 +287,7 @@ class TestClaudeCodeImporter:
         history.write_text("\n".join(lines) + "\n")
 
         with patch.object(ClaudeCodeImporter, "HISTORY_PATH", history):
-            messages = ClaudeCodeImporter.extract_messages(limit=5)
+            messages = ClaudeCodeImporter.extract_messages(limit=5, source="history")
 
         assert len(messages) == 5
 
@@ -299,7 +300,7 @@ class TestClaudeCodeImporter:
         )
 
         with patch.object(ClaudeCodeImporter, "HISTORY_PATH", history):
-            messages = ClaudeCodeImporter.extract_messages()
+            messages = ClaudeCodeImporter.extract_messages(source="history")
 
         assert len(messages) == 1
 
@@ -312,7 +313,7 @@ class TestClaudeCodeImporter:
         )
 
         with patch.object(ClaudeCodeImporter, "HISTORY_PATH", history):
-            messages = ClaudeCodeImporter.extract_messages()
+            messages = ClaudeCodeImporter.extract_messages(source="history")
 
         assert len(messages) == 1
 
@@ -1231,3 +1232,107 @@ class TestEvalExampleFormat:
             data = json.loads(f.readline())
 
         assert set(data.keys()) == {"task_input", "expected_behavior", "difficulty", "category", "source"}
+
+
+# ── Claude Code Projects Importer ────────────────────────────────────────────
+
+
+def _write_claude_session(path: Path, events: list[dict]) -> None:
+    path.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+
+
+def _claude_user(text: str) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": text}}
+
+
+def _claude_assistant_text(text: str) -> dict:
+    return {
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    }
+
+
+def _claude_assistant_tool_use(name: str = "Bash") -> dict:
+    return {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "name": name, "input": {}}],
+        },
+    }
+
+
+def _claude_user_tool_result(text: str = "ok") -> dict:
+    return {
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "content": text}]},
+    }
+
+
+class TestClaudeCodeProjectsImporter:
+    def test_rejects_invalid_source(self):
+        with pytest.raises(ValueError):
+            ClaudeCodeImporter.extract_messages(source="bogus")
+
+    def test_parses_paired_turns_from_project_transcripts(self, tmp_path):
+        projects = tmp_path / "projects" / "-Users-test"
+        projects.mkdir(parents=True)
+        _write_claude_session(
+            projects / "abc.jsonl",
+            [
+                {"type": "permission-mode", "permissionMode": "default"},
+                _claude_user("explain how this codebase routes requests"),
+                _claude_assistant_text("It uses middleware for routing."),
+                _claude_user("now refactor it to use FastAPI"),
+                _claude_assistant_text("Here is the refactor plan."),
+            ],
+        )
+
+        with patch.object(ClaudeCodeImporter, "PROJECTS_DIR", tmp_path / "projects"):
+            messages = ClaudeCodeImporter.extract_messages(source="projects")
+
+        assert len(messages) == 2
+        assert messages[0]["task_input"] == "explain how this codebase routes requests"
+        assert messages[0]["assistant_response"] == "It uses middleware for routing."
+        assert messages[0]["source"] == "claude-code"
+        assert messages[0]["project"] == "-Users-test"
+        assert messages[0]["session_id"] == "abc"
+
+    def test_concatenates_multiple_assistant_text_turns_and_skips_tool_results(self, tmp_path):
+        session = tmp_path / "abc.jsonl"
+        _write_claude_session(
+            session,
+            [
+                _claude_user("run the tests and tell me what failed"),
+                _claude_assistant_text("Running them now."),
+                _claude_assistant_tool_use("Bash"),
+                _claude_user_tool_result("FAILED: 2 tests"),
+                _claude_assistant_text("Two integration tests failed in auth_test.py."),
+            ],
+        )
+
+        messages = _parse_claude_code_session(session, project="-Users-test")
+
+        assert len(messages) == 1
+        assert "Running them now." in messages[0]["assistant_response"]
+        assert "Two integration tests failed" in messages[0]["assistant_response"]
+        assert messages[0]["task_input"] == "run the tests and tell me what failed"
+
+    def test_auto_prefers_projects_then_falls_back_to_history(self, tmp_path):
+        history = tmp_path / "history.jsonl"
+        history.write_text(json.dumps({"display": "legacy prompt with enough length", "timestamp": 1}) + "\n")
+        projects = tmp_path / "projects" / "repo"
+        projects.mkdir(parents=True)
+        _write_claude_session(
+            projects / "abc.jsonl",
+            [_claude_user("project prompt with enough length"), _claude_assistant_text("project answer")],
+        )
+
+        with patch.object(ClaudeCodeImporter, "HISTORY_PATH", history), patch.object(
+            ClaudeCodeImporter, "PROJECTS_DIR", tmp_path / "projects"
+        ):
+            messages = ClaudeCodeImporter.extract_messages(source="auto")
+
+        assert len(messages) == 1
+        assert messages[0]["task_input"] == "project prompt with enough length"
+        assert "assistant_response" in messages[0]

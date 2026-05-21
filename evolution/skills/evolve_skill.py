@@ -6,6 +6,7 @@ Usage:
 """
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -14,23 +15,135 @@ from typing import Optional
 
 import click
 import dspy
+import litellm
 from rich.console import Console
-from rich.panel import Panel
 from rich.table import Table
 
-from evolution.core.config import EvolutionConfig, get_hermes_agent_path
+from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
 from evolution.core.external_importers import build_dataset_from_external
-from evolution.core.fitness import skill_fitness_metric, LLMJudge, FitnessScore
+from evolution.core.fitness import skill_fitness_metric
 from evolution.core.constraints import ConstraintValidator
+from evolution.core.run_report import build_run_report
 from evolution.skills.skill_module import (
     SkillModule,
     load_skill,
     find_skill,
     reassemble_skill,
+    _SKILL_BODY_SENTINEL_,
+    _SKILL_INSTRUCTION_HEADER,
 )
 
 console = Console()
+
+# Default per-request timeout for every LiteLLM call DSPy makes. Without an
+# explicit value, silent provider/gateway drops can hang the whole optimization
+# loop indefinitely. Override with LITELLM_REQUEST_TIMEOUT.
+litellm.request_timeout = float(os.environ.get("LITELLM_REQUEST_TIMEOUT", "90"))
+
+
+def build_gepa_optimizer(
+    *,
+    iterations: int,
+    optimizer_model: str,
+    metric=skill_fitness_metric,
+):
+    """Construct a GEPA optimizer across DSPy API variants.
+
+    DSPy/GEPA changed constructor names across releases. Prefer the modern
+    ``max_full_evals`` budget and ``reflection_lm`` arguments, then fall back to
+    ``max_metric_calls`` or the old ``max_steps`` name only if needed.
+    """
+    reflection_lm = dspy.LM(optimizer_model)
+    attempts = [
+        {"metric": metric, "max_full_evals": iterations, "reflection_lm": reflection_lm},
+        {"metric": metric, "max_metric_calls": iterations, "reflection_lm": reflection_lm},
+        {"metric": metric, "max_full_evals": iterations},
+        {"metric": metric, "max_metric_calls": iterations},
+        {"metric": metric, "max_steps": iterations},
+    ]
+    last_error: TypeError | None = None
+    for kwargs in attempts:
+        try:
+            return dspy.GEPA(**kwargs)
+        except TypeError as exc:
+            last_error = exc
+            continue
+    assert last_error is not None
+    raise last_error
+
+
+def _candidate_instruction_texts(module) -> list[str]:
+    """Return instruction/docstring slots that DSPy optimizers may mutate."""
+    candidates: list[str] = []
+    predictor = getattr(module, "predictor", None)
+    nested_predict = getattr(predictor, "predict", None)
+
+    for obj in (nested_predict, predictor):
+        if obj is None:
+            continue
+        signature = getattr(obj, "signature", None)
+        instructions = getattr(signature, "instructions", None)
+        if instructions:
+            candidates.append(instructions)
+        for attr in ("__doc__", "doc"):
+            value = getattr(obj, attr, None)
+            if value:
+                candidates.append(value)
+
+    return candidates
+
+
+def _extract_wrapped_body(instruction_text: str) -> str | None:
+    if not instruction_text.startswith(_SKILL_INSTRUCTION_HEADER):
+        return None
+    rest = instruction_text[len(_SKILL_INSTRUCTION_HEADER) :]
+    if _SKILL_BODY_SENTINEL_ not in rest:
+        return None
+    body = rest.split(_SKILL_BODY_SENTINEL_, 1)[0].strip()
+    return body or None
+
+
+def _extract_evolved_skill_body(module, original_skill_body: str) -> str:
+    """Extract the actual evolved skill body from optimizer-mutated text.
+
+    GEPA mutates predictor instruction text, not arbitrary attributes like
+    ``SkillModule.skill_text``. Return the first wrapped candidate that differs
+    from the original; if no candidate changed, return the original body.
+    """
+    fallback_original = None
+    for instruction_text in _candidate_instruction_texts(module):
+        body = _extract_wrapped_body(instruction_text)
+        if not body:
+            continue
+        if body != original_skill_body:
+            return body
+        fallback_original = body
+    return fallback_original or original_skill_body
+
+
+def _metric_score(metric_result) -> float:
+    """Extract a numeric score from either float metrics or DSPy Predictions."""
+    if hasattr(metric_result, "score"):
+        return float(metric_result.score)
+    return float(metric_result)
+
+
+def should_deploy_evolution(
+    *,
+    baseline_text: str,
+    evolved_text: str,
+    improvement: float,
+    constraints_passed: bool,
+) -> bool:
+    """Conservative final gate before recommending an evolved artifact."""
+    if not constraints_passed:
+        return False
+    if improvement <= 0:
+        return False
+    if baseline_text.strip() == evolved_text.strip():
+        return False
+    return True
 
 
 def evolve(
@@ -71,10 +184,10 @@ def evolve(
     console.print(f"  Description: {skill['description'][:80]}...")
 
     if dry_run:
-        console.print(f"\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
+        console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would generate eval dataset (source: {eval_source})")
         console.print(f"  Would run GEPA optimization ({iterations} iterations)")
-        console.print(f"  Would validate constraints and create PR")
+        console.print("  Would validate constraints and create PR")
         return
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
@@ -117,9 +230,13 @@ def evolve(
     console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
 
     # ── 3. Validate constraints on baseline ─────────────────────────────
-    console.print(f"\n[bold]Validating baseline constraints[/bold]")
+    console.print("\n[bold]Validating baseline constraints[/bold]")
     validator = ConstraintValidator(config)
-    baseline_constraints = validator.validate_all(skill["body"], "skill")
+    baseline_constraints = validator.validate_skill_candidate(
+        body_text=skill["body"],
+        full_skill_text=skill["raw"],
+        baseline_body=skill["body"],
+    )
     all_pass = True
     for c in baseline_constraints:
         icon = "✓" if c.passed else "✗"
@@ -132,7 +249,7 @@ def evolve(
         console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
 
     # ── 4. Set up DSPy + GEPA optimizer ─────────────────────────────────
-    console.print(f"\n[bold]Configuring optimizer[/bold]")
+    console.print("\n[bold]Configuring optimizer[/bold]")
     console.print(f"  Optimizer: GEPA ({iterations} iterations)")
     console.print(f"  Optimizer model: {optimizer_model}")
     console.print(f"  Eval model: {eval_model}")
@@ -154,9 +271,10 @@ def evolve(
     start_time = time.time()
 
     try:
-        optimizer = dspy.GEPA(
+        optimizer = build_gepa_optimizer(
+            iterations=iterations,
+            optimizer_model=optimizer_model,
             metric=skill_fitness_metric,
-            max_steps=iterations,
         )
 
         optimized_module = optimizer.compile(
@@ -179,14 +297,22 @@ def evolve(
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
 
-    # ── 6. Extract evolved skill text ───────────────────────────────────
-    # The optimized module's instructions contain the evolved skill text
-    evolved_body = optimized_module.skill_text
+    # ── 6. Extract evolved skill body ───────────────────────────────────
+    evolved_body = _extract_evolved_skill_body(optimized_module, skill["body"])
+    if not evolved_body.strip():
+        console.print("[yellow]  ⚠ Could not extract evolved body — using baseline[/yellow]")
+        evolved_body = skill["body"]
+    elif evolved_body == skill["body"]:
+        console.print("[dim]  (baseline body retained — optimizer found no improved variant)[/dim]")
     evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
 
     # ── 7. Validate evolved skill ───────────────────────────────────────
-    console.print(f"\n[bold]Validating evolved skill[/bold]")
-    evolved_constraints = validator.validate_all(evolved_body, "skill", baseline_text=skill["body"])
+    console.print("\n[bold]Validating evolved skill[/bold]")
+    evolved_constraints = validator.validate_skill_candidate(
+        body_text=evolved_body,
+        full_skill_text=evolved_full,
+        baseline_body=skill["body"],
+    )
     all_pass = True
     for c in evolved_constraints:
         icon = "✓" if c.passed else "✗"
@@ -216,15 +342,21 @@ def evolve(
         with dspy.context(lm=lm):
             baseline_pred = baseline_module(task_input=ex.task_input)
             baseline_score = skill_fitness_metric(ex, baseline_pred)
-            baseline_scores.append(baseline_score)
+            baseline_scores.append(_metric_score(baseline_score))
 
             evolved_pred = optimized_module(task_input=ex.task_input)
             evolved_score = skill_fitness_metric(ex, evolved_pred)
-            evolved_scores.append(evolved_score)
+            evolved_scores.append(_metric_score(evolved_score))
 
     avg_baseline = sum(baseline_scores) / max(1, len(baseline_scores))
     avg_evolved = sum(evolved_scores) / max(1, len(evolved_scores))
     improvement = avg_evolved - avg_baseline
+    deployable = should_deploy_evolution(
+        baseline_text=skill["body"],
+        evolved_text=evolved_body,
+        improvement=improvement,
+        constraints_passed=all_pass,
+    )
 
     # ── 9. Report results ───────────────────────────────────────────────
     table = Table(title="Evolution Results")
@@ -248,6 +380,7 @@ def evolve(
     )
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
     table.add_row("Iterations", "", str(iterations), "")
+    table.add_row("Deployable", "", "yes" if deployable else "no", "")
 
     console.print()
     console.print(table)
@@ -280,16 +413,31 @@ def evolve(
         "holdout_examples": len(dataset.holdout),
         "elapsed_seconds": elapsed,
         "constraints_passed": all_pass,
+        "deployable": deployable,
     }
     (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
 
+    run_report = build_run_report(
+        target_type="skill",
+        target_name=skill_name,
+        baseline_text=skill["body"],
+        optimized_text=evolved_body,
+        baseline_score=avg_baseline,
+        optimized_score=avg_evolved,
+        constraints_passed=all_pass,
+        metrics=metrics,
+    )
+    (output_dir / "run_report.json").write_text(json.dumps(run_report, indent=2))
+
     console.print(f"\n  Output saved to {output_dir}/")
 
-    if improvement > 0:
+    if deployable:
         console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({improvement/max(0.001, avg_baseline)*100:+.1f}%)[/bold green]")
         console.print(f"  Review the diff: diff {output_dir}/baseline_skill.md {output_dir}/evolved_skill.md")
+    elif skill["body"].strip() == evolved_body.strip():
+        console.print("\n[yellow]⚠ Evolution produced no skill-body diff — not deployable[/yellow]")
     else:
-        console.print(f"\n[yellow]⚠ Evolution did not improve skill (change: {improvement:+.3f})[/yellow]")
+        console.print(f"\n[yellow]⚠ Evolution is not deployable (change: {improvement:+.3f})[/yellow]")
         console.print("  Try: more iterations, better eval dataset, or different optimizer model")
 
 

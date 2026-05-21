@@ -15,7 +15,9 @@ authors = [
 keywords = ["llm", "optimization", "evolution", "dspy", "gepa", "hermes", "agent"]
 
 dependencies = [
-    "dspy>=3.0.0",
+    # dspy[optuna] pulls in optuna, which DSPy's MIPROv2 fallback requires.
+    "dspy[optuna]>=3.0.0",
+    "litellm>=1.0.0",
     "openai>=1.0.0",
     "pyyaml>=6.0",
     "click>=8.0",

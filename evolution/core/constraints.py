@@ -5,6 +5,7 @@ considered valid. Failed constraints = immediate rejection.
 """
 
 import subprocess
+import sys
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
@@ -40,7 +41,7 @@ class ConstraintValidator:
         results.append(self._check_size(artifact_text, artifact_type))
 
         # 2. Growth limit (if baseline provided)
-        if baseline_text:
+        if baseline_text is not None:
             results.append(self._check_growth(artifact_text, baseline_text, artifact_type))
 
         # 3. Non-empty
@@ -52,11 +53,33 @@ class ConstraintValidator:
 
         return results
 
+    def validate_skill_candidate(
+        self,
+        body_text: str,
+        full_skill_text: str,
+        baseline_body: Optional[str] = None,
+    ) -> list[ConstraintResult]:
+        """Validate an evolved skill without mixing body and full-file checks.
+
+        Size, growth, and non-empty limits apply to the mutable Markdown body so
+        unchanged YAML frontmatter does not distort budget checks. Structural
+        validation applies to the reassembled full ``SKILL.md`` so the candidate
+        must still contain frontmatter, ``name``, and ``description``.
+        """
+        results = [
+            self._check_size(body_text, "skill"),
+        ]
+        if baseline_body is not None:
+            results.append(self._check_growth(body_text, baseline_body, "skill"))
+        results.append(self._check_non_empty(body_text))
+        results.append(self._check_skill_structure(full_skill_text))
+        return results
+
     def run_test_suite(self, hermes_repo: Path) -> ConstraintResult:
         """Run the full hermes-agent test suite. Must pass 100%."""
         try:
             result = subprocess.run(
-                ["python", "-m", "pytest", "tests/", "-q", "--tb=no"],
+                [sys.executable, "-m", "pytest", "tests/", "-q", "--tb=no"],
                 capture_output=True,
                 text=True,
                 timeout=300,

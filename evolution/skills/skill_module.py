@@ -1,8 +1,8 @@
-"""Wraps a SKILL.md file as a DSPy module for optimization.
+"""Wrap a SKILL.md file as a DSPy module for optimization.
 
-The key abstraction: a skill file becomes a parameterized DSPy module
-where the skill text is the optimizable parameter. GEPA can then
-mutate the skill text and evaluate the results.
+The mutable skill body is embedded in predictor instructions, because DSPy
+optimizers such as GEPA mutate signature instructions/demos rather than normal
+Python instance attributes or runtime input fields.
 """
 
 import re
@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Optional
 
 import dspy
+
+
+# Delimits the optimizable skill body from the fixed task wrapper in predictor
+# instructions. HTML comments are legal Markdown but unlikely to appear by
+# accident in skill text.
+_SKILL_BODY_SENTINEL_ = "\n\n<!-- ___SKILL_EVOLUTION_SENTINEL___ -->\n\n"
+_SKILL_INSTRUCTION_HEADER = "Follow these skill instructions to complete the task:\n\n"
 
 
 def load_skill(skill_path: Path) -> dict:
@@ -84,11 +91,10 @@ def find_skill(skill_name: str, hermes_agent_path: Path) -> Optional[Path]:
 class SkillModule(dspy.Module):
     """A DSPy module that wraps a skill file for optimization.
 
-    The skill text (body) is the parameter that GEPA optimizes.
-    On each forward pass, the module:
-    1. Uses the skill text as instructions
-    2. Processes the task input
-    3. Returns the agent's response
+    The skill body is embedded in predictor signature instructions so prompt
+    optimizers can mutate it. Passing the body as an InputField leaves it
+    invisible to GEPA/MIPRO and causes "ghost improvements": scores improve
+    while saved output still contains the original skill text.
     """
 
     class TaskWithSkill(dspy.Signature):
@@ -97,21 +103,45 @@ class SkillModule(dspy.Module):
         You are an AI agent following specific skill instructions to complete a task.
         Read the skill instructions carefully and follow the procedure described.
         """
-        skill_instructions: str = dspy.InputField(desc="The skill instructions to follow")
+
         task_input: str = dspy.InputField(desc="The task to complete")
         output: str = dspy.OutputField(desc="Your response following the skill instructions")
 
     def __init__(self, skill_text: str):
         super().__init__()
+        self._skill_text = ""
         self.skill_text = skill_text
-        self.predictor = dspy.ChainOfThought(self.TaskWithSkill)
+
+    @property
+    def skill_text(self) -> str:
+        """The current skill body embedded in predictor instructions."""
+        return self._skill_text
+
+    @skill_text.setter
+    def skill_text(self, value: str) -> None:
+        self._skill_text = value
+        self.predictor = dspy.ChainOfThought(
+            self.TaskWithSkill.with_instructions(_wrap_skill_instructions(value))
+        )
+
+    # Compatibility alias used by some PRs/tests.
+    @property
+    def skill_body(self) -> str:
+        return self.skill_text
+
+    @skill_body.setter
+    def skill_body(self, value: str) -> None:
+        self.skill_text = value
 
     def forward(self, task_input: str) -> dspy.Prediction:
-        result = self.predictor(
-            skill_instructions=self.skill_text,
-            task_input=task_input,
-        )
+        result = self.predictor(task_input=task_input)
         return dspy.Prediction(output=result.output)
+
+
+def _wrap_skill_instructions(skill_text: str) -> str:
+    """Wrap mutable skill body with a stable header/sentinel/fixed wrapper."""
+    base_instructions = SkillModule.TaskWithSkill.__doc__ or ""
+    return f"{_SKILL_INSTRUCTION_HEADER}{skill_text}{_SKILL_BODY_SENTINEL_}{base_instructions}"
 
 
 def reassemble_skill(frontmatter: str, evolved_body: str) -> str:
