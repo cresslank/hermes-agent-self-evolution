@@ -53,6 +53,30 @@ def test_evaluate_report_rejects_no_improvement_and_failed_constraints(tmp_path)
     assert any("holdout delta" in failure for failure in result.failures)
 
 
+def test_evaluate_report_rejects_string_false_constraints(tmp_path):
+    report_path = _write_report(
+        tmp_path / "report.json",
+        constraints={"all_passed": "false"},
+    )
+
+    result = evaluate_report(report_path)
+
+    assert not result.passed
+    assert result.failures == ["constraints.all_passed must be a boolean"]
+
+
+def test_evaluate_report_rejects_malformed_numeric_fields(tmp_path):
+    report_path = _write_report(
+        tmp_path / "report.json",
+        baseline={"size_bytes": "not-a-number", "score": 0.4},
+    )
+
+    result = evaluate_report(report_path)
+
+    assert not result.passed
+    assert result.failures == ["baseline.size_bytes must be numeric"]
+
+
 def test_build_run_report_uses_stable_schema():
     report = build_run_report(
         target_type="skill",

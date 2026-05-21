@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shlex
 import subprocess
 from dataclasses import asdict, dataclass, field
@@ -42,6 +43,17 @@ def _get(data: dict, dotted: str):
     return current
 
 
+def _finite_float(value: Any, field_name: str) -> float:
+    """Parse a required numeric field, rejecting malformed/non-finite values."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be numeric") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{field_name} must be finite")
+    return parsed
+
+
 def evaluate_report(
     report_path: Path,
     *,
@@ -79,10 +91,23 @@ def evaluate_report(
     if failures:
         return GateResult(False, failures, warnings, thresholds, observed)
 
-    baseline_size = float(_get(report, "baseline.size_bytes"))
-    optimized_size = float(_get(report, "optimized.size_bytes"))
-    holdout_delta = float(_get(report, "scores.holdout_delta"))
-    constraints_passed = bool(_get(report, "constraints.all_passed"))
+    try:
+        baseline_size = _finite_float(_get(report, "baseline.size_bytes"), "baseline.size_bytes")
+        optimized_size = _finite_float(_get(report, "optimized.size_bytes"), "optimized.size_bytes")
+        holdout_delta = _finite_float(_get(report, "scores.holdout_delta"), "scores.holdout_delta")
+        constraints_passed_value = _get(report, "constraints.all_passed")
+    except (TypeError, ValueError) as exc:
+        return GateResult(False, [str(exc)], warnings, thresholds, observed)
+
+    if not isinstance(constraints_passed_value, bool):
+        return GateResult(
+            False,
+            ["constraints.all_passed must be a boolean"],
+            warnings,
+            thresholds,
+            observed,
+        )
+    constraints_passed = constraints_passed_value
     artifact_growth = (optimized_size - baseline_size) / max(1.0, baseline_size)
 
     observed.update({
@@ -100,14 +125,16 @@ def evaluate_report(
 
     if max_cost_increase is not None:
         try:
-            baseline_cost = float(_get(report, "baseline.cost"))
-            optimized_cost = float(_get(report, "optimized.cost"))
+            baseline_cost = _finite_float(_get(report, "baseline.cost"), "baseline.cost")
+            optimized_cost = _finite_float(_get(report, "optimized.cost"), "optimized.cost")
             cost_growth = (optimized_cost - baseline_cost) / max(1.0, baseline_cost)
             observed["cost_growth"] = cost_growth
             if cost_growth > max_cost_increase:
                 failures.append(f"cost growth {cost_growth:+.2%} exceeds maximum {max_cost_increase:+.2%}")
         except KeyError:
             failures.append("missing required field for cost gate: baseline.cost/optimized.cost")
+        except (TypeError, ValueError) as exc:
+            failures.append(str(exc))
 
     for command in benchmark_commands or []:
         try:

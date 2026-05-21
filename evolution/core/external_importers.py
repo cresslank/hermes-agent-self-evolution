@@ -34,6 +34,9 @@ from rich.console import Console
 from rich.progress import Progress
 
 from evolution.core.dataset_builder import EvalExample, EvalDataset
+from evolution.core.dspy_runtime import harden_dspy_cache
+
+harden_dspy_cache()
 
 console = Console()
 
@@ -164,20 +167,23 @@ class ClaudeCodeImporter:
        assistant_response)`` examples comparable to Copilot/Hermes importers.
     2. ``~/.claude/history.jsonl`` — legacy flat log of user prompts only.
 
-    Default ``source=\"auto\"`` prefers rich project transcripts and falls back
-    to history when projects are missing or empty.
+    Default ``source=\"history\"`` keeps the legacy prompt-only behavior. Pass
+    ``source=\"projects\"`` for full transcripts, or ``source=\"auto\"`` to prefer
+    project transcripts and fall back to history. Full transcript import can send
+    local assistant/user content to the relevance-scoring LLM, so it is never the
+    implicit default.
     """
 
     HISTORY_PATH = Path.home() / ".claude" / "history.jsonl"
     PROJECTS_DIR = Path.home() / ".claude" / "projects"
 
     @staticmethod
-    def extract_messages(limit: int = 0, source: str = "auto") -> list[dict]:
+    def extract_messages(limit: int = 0, source: str = "history") -> list[dict]:
         """Read messages from Claude Code session storage.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
-            source: ``auto`` (default), ``projects``, or ``history``.
+            source: ``history`` (default), ``projects``, or ``auto``.
 
         Returns:
             List of dicts. Project transcripts additionally include

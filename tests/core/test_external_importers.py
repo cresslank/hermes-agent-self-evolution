@@ -1336,3 +1336,22 @@ class TestClaudeCodeProjectsImporter:
         assert len(messages) == 1
         assert messages[0]["task_input"] == "project prompt with enough length"
         assert "assistant_response" in messages[0]
+
+    def test_default_uses_history_not_full_project_transcripts(self, tmp_path):
+        history = tmp_path / "history.jsonl"
+        history.write_text(json.dumps({"display": "legacy prompt with enough length", "timestamp": 1}) + "\n")
+        projects = tmp_path / "projects" / "repo"
+        projects.mkdir(parents=True)
+        _write_claude_session(
+            projects / "abc.jsonl",
+            [_claude_user("project prompt with enough length"), _claude_assistant_text("project answer")],
+        )
+
+        with patch.object(ClaudeCodeImporter, "HISTORY_PATH", history), patch.object(
+            ClaudeCodeImporter, "PROJECTS_DIR", tmp_path / "projects"
+        ):
+            messages = ClaudeCodeImporter.extract_messages()
+
+        assert len(messages) == 1
+        assert messages[0]["task_input"] == "legacy prompt with enough length"
+        assert "assistant_response" not in messages[0]

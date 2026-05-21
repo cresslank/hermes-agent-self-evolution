@@ -24,6 +24,7 @@ from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset,
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import skill_fitness_metric
 from evolution.core.constraints import ConstraintValidator
+from evolution.core.dspy_runtime import harden_dspy_cache
 from evolution.core.run_report import build_run_report
 from evolution.skills.skill_module import (
     SkillModule,
@@ -40,6 +41,7 @@ console = Console()
 # explicit value, silent provider/gateway drops can hang the whole optimization
 # loop indefinitely. Override with LITELLM_REQUEST_TIMEOUT.
 litellm.request_timeout = float(os.environ.get("LITELLM_REQUEST_TIMEOUT", "90"))
+harden_dspy_cache()
 
 
 def build_gepa_optimizer(
