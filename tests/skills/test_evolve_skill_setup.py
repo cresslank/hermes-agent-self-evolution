@@ -1,4 +1,4 @@
-"""Tests for module-level setup in evolve_skill."""
+"""Tests for runtime setup in evolve_skill."""
 
 import importlib
 import os
@@ -19,18 +19,32 @@ def reload_evolve_skill():
 
 
 class TestLitellmRequestTimeout:
-    def test_default_timeout_is_90s(self, reload_evolve_skill):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LITELLM_REQUEST_TIMEOUT", None)
-            reload_evolve_skill()
-            assert litellm.request_timeout == 90.0
+    def test_import_does_not_mutate_timeout(self, reload_evolve_skill):
+        litellm.request_timeout = 12.0
 
-    def test_env_var_overrides_default(self, reload_evolve_skill):
         with patch.dict(os.environ, {"LITELLM_REQUEST_TIMEOUT": "30"}):
             reload_evolve_skill()
-            assert litellm.request_timeout == 30.0
 
-    def test_invalid_env_var_raises_at_import(self, reload_evolve_skill):
+        assert litellm.request_timeout == 12.0
+
+    def test_configure_runtime_uses_default_timeout(self, reload_evolve_skill):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_REQUEST_TIMEOUT", None)
+            mod = reload_evolve_skill()
+            mod.configure_runtime()
+
+        assert litellm.request_timeout == 90.0
+
+    def test_configure_runtime_env_var_overrides_default(self, reload_evolve_skill):
+        with patch.dict(os.environ, {"LITELLM_REQUEST_TIMEOUT": "30"}):
+            mod = reload_evolve_skill()
+            mod.configure_runtime()
+
+        assert litellm.request_timeout == 30.0
+
+    def test_invalid_env_var_falls_back_to_default(self, reload_evolve_skill):
         with patch.dict(os.environ, {"LITELLM_REQUEST_TIMEOUT": "not-a-number"}):
-            with pytest.raises(ValueError):
-                reload_evolve_skill()
+            mod = reload_evolve_skill()
+            mod.configure_runtime()
+
+        assert litellm.request_timeout == 90.0

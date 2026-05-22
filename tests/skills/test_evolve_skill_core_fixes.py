@@ -10,6 +10,7 @@ from evolution.skills import evolve_skill
 from evolution.skills.evolve_skill import (
     _extract_evolved_skill_body,
     build_gepa_optimizer,
+    decide_deployment,
     should_deploy_evolution,
 )
 from evolution.skills.skill_module import (
@@ -164,31 +165,81 @@ class TestGepaCompatibility:
 
 
 class TestDeploymentGate:
-    def test_rejects_identical_artifact_even_with_positive_score(self):
-        assert not should_deploy_evolution(
+    def test_reports_identical_artifact_reason_even_with_positive_score(self):
+        decision = decide_deployment(
             baseline_text="# Same",
             evolved_text="# Same",
             improvement=0.5,
             constraints_passed=True,
+            tests_ran=False,
         )
 
-    def test_rejects_negative_or_zero_improvement(self):
-        assert not should_deploy_evolution(
+        assert not decision.deployable
+        assert decision.reasons == ["no_skill_body_diff", "tests_not_run"]
+
+    def test_reports_non_positive_improvement_reason(self):
+        decision = decide_deployment(
             baseline_text="# Old",
             evolved_text="# New",
             improvement=0.0,
             constraints_passed=True,
+            tests_ran=False,
         )
 
-    def test_rejects_failed_constraints(self):
-        assert not should_deploy_evolution(
+        assert not decision.deployable
+        assert "no_positive_holdout_delta" in decision.reasons
+
+    def test_reports_failed_constraints_reason(self):
+        decision = decide_deployment(
             baseline_text="# Old",
             evolved_text="# New",
             improvement=0.2,
             constraints_passed=False,
+            tests_ran=True,
+            tests_passed=True,
         )
 
+        assert not decision.deployable
+        assert decision.reasons == ["constraints_failed"]
+
+    def test_reports_failed_tests_reason(self):
+        decision = decide_deployment(
+            baseline_text="# Old",
+            evolved_text="# New",
+            improvement=0.2,
+            constraints_passed=True,
+            tests_ran=True,
+            tests_passed=False,
+        )
+
+        assert not decision.deployable
+        assert decision.reasons == ["tests_failed"]
+
+    def test_reports_missing_test_result_as_failed_tests(self):
+        decision = decide_deployment(
+            baseline_text="# Old",
+            evolved_text="# New",
+            improvement=0.2,
+            constraints_passed=True,
+            tests_ran=True,
+            tests_passed=None,
+        )
+
+        assert not decision.deployable
+        assert decision.reasons == ["tests_failed"]
+
     def test_accepts_changed_artifact_with_positive_improvement_and_constraints(self):
+        decision = decide_deployment(
+            baseline_text="# Old",
+            evolved_text="# New",
+            improvement=0.2,
+            constraints_passed=True,
+            tests_ran=True,
+            tests_passed=True,
+        )
+
+        assert decision.deployable
+        assert decision.reasons == []
         assert should_deploy_evolution(
             baseline_text="# Old",
             evolved_text="# New",

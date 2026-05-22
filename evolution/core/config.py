@@ -3,8 +3,6 @@
 import os
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional
-
 
 @dataclass
 class EvolutionConfig:

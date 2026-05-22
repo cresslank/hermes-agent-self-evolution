@@ -17,6 +17,8 @@ datasets/**/*.json
 
 # Evolution snapshots
 snapshots/
+output/
+.hermes/baselines/
 *.pkl
 
 # IDE

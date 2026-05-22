@@ -5,7 +5,6 @@ optimizers such as GEPA mutate signature instructions/demos rather than normal
 Python instance attributes or runtime input fields.
 """
 
-import re
 from pathlib import Path
 from typing import Optional
 

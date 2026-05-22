@@ -1,83 +1,108 @@
 # 🧬 Hermes Agent Self-Evolution
 
-**Evolutionary self-improvement for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
+Local research harness for evolving Hermes Agent skill text with DSPy/GEPA-style prompt optimization. It reads a Hermes Agent checkout, builds evaluation data, runs an optimizer, and writes inspectable local outputs for human review.
 
-Hermes Agent Self-Evolution uses DSPy + GEPA (Genetic-Pareto Prompt Evolution) to automatically evolve and optimize Hermes Agent's skills, tool descriptions, system prompts, and code — producing measurably better versions through reflective evolutionary search.
+This is **not** an autonomous self-improvement system. It does not write directly into live Hermes skills, does not open PRs, and does not implement the Phase 2+ roadmap commands yet.
 
-**No GPU training required.** Everything operates via API calls — mutating text, evaluating results, and selecting the best variants. ~$2-10 per optimization run.
+## Current Status
 
-## How It Works
-
-```
-Read current skill/prompt/tool ──► Generate eval dataset
-                                        │
-                                        ▼
-                                   GEPA Optimizer ◄── Execution traces
-                                        │                    ▲
-                                        ▼                    │
-                                   Candidate variants ──► Evaluate
-                                        │
-                                   Constraint gates (tests, size limits, benchmarks)
-                                        │
-                                        ▼
-                                   Best variant ──► PR against hermes-agent
-```
-
-GEPA reads execution traces to understand *why* things fail (not just that they failed), then proposes targeted improvements. ICLR 2026 Oral, MIT licensed.
+| Area | Current status | Notes |
+|------|----------------|-------|
+| Phase 1: skill text experiments | Prototype usable | Loads `SKILL.md`, builds or loads eval data, runs the DSPy optimizer path, validates constraints, and writes local output. |
+| Phase 1 gates | Partial but explicit | Size/growth/frontmatter checks run. `--run-tests` now runs the target Hermes repo pytest suite when requested. Promotion gates are opt-in. |
+| External session import | Prototype usable, privacy-sensitive | Claude Code defaults to prompt-only history. Full transcript sources require explicit importer choices and should be treated as local/private data. |
+| Phase 2+: tool descriptions, prompts, code evolution, continuous loop | Planned only | Package directories may exist, but user-facing commands are not implemented. |
+| PR/deploy automation | Not implemented | Output is local under `output/<skill>/<timestamp>/`; humans review diffs before applying anything. |
 
 ## Quick Start
 
-```bash
-# Install
-git clone https://github.com/NousResearch/hermes-agent-self-evolution.git
-cd hermes-agent-self-evolution
-pip install -e ".[dev]"
+Use a supported Python. The package currently declares `>=3.10,<3.14`; if local `python3` is 3.14, use `python3.11` or another supported interpreter explicitly.
 
-# Point at your hermes-agent repo
+```bash
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+
+# Point at a Hermes Agent repo. If omitted, the tool tries ~/.hermes/hermes-agent.
 export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
-# Evolve a skill (synthetic eval data)
+# Check setup without model calls or writes beyond normal import/cache behavior.
 python -m evolution.skills.evolve_skill \
-    --skill github-code-review \
-    --iterations 10 \
-    --eval-source synthetic
-
-# Or use real session history from Claude Code, Copilot, and Hermes
-python -m evolution.skills.evolve_skill \
-    --skill github-code-review \
-    --iterations 10 \
-    --eval-source sessiondb
+  --skill github-code-review \
+  --iterations 1 \
+  --eval-source synthetic \
+  --dry-run
 ```
 
-## What It Optimizes
+Run a local experiment only after you have provider credentials/config for the selected LiteLLM model:
 
-| Phase | Target | Engine | Status |
-|-------|--------|--------|--------|
-| **Phase 1** | Skill files (SKILL.md) | DSPy + GEPA | ✅ Implemented |
-| **Phase 2** | Tool descriptions | DSPy + GEPA | 🔲 Planned |
-| **Phase 3** | System prompt sections | DSPy + GEPA | 🔲 Planned |
-| **Phase 4** | Tool implementation code | Darwinian Evolver | 🔲 Planned |
-| **Phase 5** | Continuous improvement loop | Automated pipeline | 🔲 Planned |
+```bash
+python -m evolution.skills.evolve_skill \
+  --skill github-code-review \
+  --iterations 3 \
+  --eval-source synthetic \
+  --run-tests \
+  --promotion-gate
+```
 
-## Engines
+Outputs are written to `output/<skill>/<timestamp>/`:
 
-| Engine | What It Does | License |
-|--------|-------------|---------|
-| **[DSPy](https://github.com/stanfordnlp/dspy) + [GEPA](https://github.com/gepa-ai/gepa)** | Reflective prompt evolution — reads execution traces, proposes targeted mutations | MIT |
-| **[Darwinian Evolver](https://github.com/imbue-ai/darwinian_evolver)** | Code evolution with Git-based organisms | AGPL v3 (external CLI only) |
+- `baseline_skill.md`
+- `evolved_skill.md`
+- `metrics.json`
+- `run_report.json`
+- `promotion_gate.json` when `--promotion-gate` is used
+
+## Evaluation Data
+
+```bash
+# Synthetic data from the selected judge/eval model.
+python -m evolution.skills.evolve_skill --skill github-code-review --eval-source synthetic
+
+# Hand-curated split directory or JSONL.
+python -m evolution.skills.evolve_skill \
+  --skill github-code-review \
+  --eval-source golden \
+  --dataset-path datasets/skills/github-code-review
+
+# Mine local tool/session history. Treat this as private data.
+python -m evolution.skills.evolve_skill --skill github-code-review --eval-source sessiondb
+```
 
 ## Guardrails
 
-Every evolved variant must pass:
-1. **Full test suite** — `pytest tests/ -q` must pass 100%
-2. **Size limits** — Skills ≤15KB, tool descriptions ≤500 chars
-3. **Caching compatibility** — No mid-conversation changes
-4. **Semantic preservation** — Must not drift from original purpose
-5. **PR review** — All changes go through human review, never direct commit
+Every candidate is checked for:
 
-## Full Plan
+1. **Skill structure** — valid frontmatter with `name` and `description`.
+2. **Size/growth limits** — skill body must stay within configured budgets.
+3. **Non-empty body** — optimizer cannot erase the skill.
+4. **Optional test suite** — `--run-tests` runs the target Hermes repo pytest suite and records failure as a deployment blocker.
+5. **Optional promotion gate** — `--promotion-gate` evaluates `run_report.json`; `--benchmark-command` runs additional local commands only when explicitly supplied.
+6. **Human review** — local output is for diff review. Nothing is applied to live skills automatically.
 
-See [PLAN.md](PLAN.md) for the complete architecture, evaluation data strategy, constraints, benchmarks integration, and phased timeline.
+## Local Checks
+
+```bash
+RTK_DISABLED=1 ruff check .
+python3.11 -m py_compile $(git ls-files '*.py')
+python3.11 -m pytest -q
+```
+
+For a fresh dependency path through Socket Firewall:
+
+```bash
+TMPDIR_RUN=$(mktemp -d)
+python3.11 -m venv "$TMPDIR_RUN/venv"
+PIP_CACHE_DIR="$TMPDIR_RUN/pip-cache" sfw "$TMPDIR_RUN/venv/bin/python" -m pip install '.[dev]'
+"$TMPDIR_RUN/venv/bin/python" -m pytest -q
+rm -rf "$TMPDIR_RUN"
+```
+
+## Docs
+
+- `PLAN.md` — architecture and roadmap; roadmap-only commands are labeled as such.
+- `docs/local-fork-operating-contract.md` — local fork boundaries and generated artifact policy.
+- `docs/supply-chain-checks.md` — dependency audit and runtime-cache notes.
 
 ## License
 

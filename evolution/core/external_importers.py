@@ -23,7 +23,6 @@ Usage from evolve_skill.py:
 """
 
 import json
-import re
 import random
 from pathlib import Path
 from typing import Optional
@@ -35,124 +34,18 @@ from rich.progress import Progress
 
 from evolution.core.dataset_builder import EvalExample, EvalDataset
 from evolution.core.dspy_runtime import harden_dspy_cache
+from evolution.core.importer_utils import (
+    MIN_DATASET_SIZE,
+    VALID_DIFFICULTIES as VALID_DIFFICULTIES,
+    _contains_secret,
+    _is_relevant_to_skill,
+    _parse_scoring_json,
+    _validate_eval_example,
+)
 
 harden_dspy_cache()
 
 console = Console()
-
-# ── Secret Detection ──────────────────────────────────────────────────────
-
-# Patterns that indicate secrets — NEVER include these in datasets.
-# Each pattern is intentionally anchored to known key formats to minimize
-# false positives on normal prose.
-SECRET_PATTERNS = re.compile(
-    r'('
-    r'sk-ant-api\S+'           # Anthropic API keys
-    r'|sk-or-v1-\S+'          # OpenRouter API keys
-    r'|sk-\S{20,}'            # Generic OpenAI-style keys (20+ chars after sk-)
-    r'|ghp_\S+'               # GitHub personal access tokens
-    r'|ghu_\S+'               # GitHub user tokens
-    r'|xoxb-\S+'              # Slack bot tokens
-    r'|xapp-\S+'              # Slack app tokens
-    r'|ntn_\S+'               # Notion integration tokens
-    r'|AKIA[0-9A-Z]{16}'      # AWS access key IDs
-    r'|Bearer\s+\S{20,}'      # Bearer auth headers (20+ char tokens)
-    r'|-----BEGIN\s+(RSA\s+)?PRIVATE\sKEY-----'  # PEM private keys
-    r'|ANTHROPIC_API_KEY'      # Known env var names (exact match)
-    r'|OPENAI_API_KEY'
-    r'|OPENROUTER_API_KEY'
-    r'|SLACK_BOT_TOKEN'
-    r'|GITHUB_TOKEN'
-    r'|AWS_SECRET_ACCESS_KEY'
-    r'|DATABASE_URL'
-    r'|\bpassword\s*[=:]\s*\S+' # password assignments (password=xxx, password: xxx)
-    r'|\bsecret\s*[=:]\s*\S+'   # secret assignments (secret=xxx, secret: xxx)
-    r'|\btoken\s*[=:]\s*\S{10,}' # token assignments with 10+ char values
-    r')',
-    re.IGNORECASE,
-)
-
-
-VALID_DIFFICULTIES = {"easy", "medium", "hard"}
-
-MIN_DATASET_SIZE = 3  # Minimum examples needed to produce a meaningful split
-
-
-def _contains_secret(text: str) -> bool:
-    """Check if text contains potential API keys or tokens."""
-    return bool(SECRET_PATTERNS.search(text))
-
-
-def _validate_eval_example(
-    task_input: str,
-    expected_behavior: str,
-    difficulty: str,
-    category: str,
-) -> Optional[dict]:
-    """Validate and normalize fields before creating an EvalExample.
-
-    Returns:
-        Dict of validated fields, or None if the example should be skipped.
-    """
-    # task_input and expected_behavior must be non-empty
-    if not task_input or not task_input.strip():
-        return None
-    if not expected_behavior or not expected_behavior.strip():
-        return None
-
-    # Normalize difficulty to a known value
-    difficulty = difficulty.strip().lower() if difficulty else "medium"
-    if difficulty not in VALID_DIFFICULTIES:
-        difficulty = "medium"
-
-    # Category must be non-empty
-    category = category.strip() if category else "general"
-    if not category:
-        category = "general"
-
-    # Cap task_input length to prevent bloated datasets
-    task_input = task_input[:2000]
-
-    return {
-        "task_input": task_input,
-        "expected_behavior": expected_behavior.strip(),
-        "difficulty": difficulty,
-        "category": category,
-    }
-
-
-def _is_relevant_to_skill(text: str, skill_name: str, skill_text: str) -> bool:
-    """Quick heuristic check if a message might be relevant to a skill.
-
-    Uses keyword overlap between the message and skill description/name.
-    This is a cheap pre-filter before the LLM does proper relevance scoring.
-    Returns True if the message shares enough vocabulary with the skill.
-    """
-    text_lower = text.lower()
-    skill_lower = skill_name.lower().replace("-", " ").replace("_", " ")
-
-    # Exact full skill name match (handles short names like "mcp", "tdd", "git")
-    if skill_lower in text_lower:
-        return True
-
-    # Individual word match (only words > 3 chars to avoid false positives
-    # from short fragments like "run", "use", etc.)
-    for word in skill_lower.split():
-        if len(word) > 3 and word in text_lower:
-            return True
-
-    # Extract meaningful keywords from skill text (first 500 chars)
-    skill_keywords = set()
-    for word in skill_text[:500].lower().split():
-        word = re.sub(r'[^a-z]', '', word)
-        if len(word) > 4:
-            skill_keywords.add(word)
-
-    # Require at least 2 keyword matches
-    message_words = set(re.sub(r'[^a-z\s]', '', text_lower).split())
-    overlap = message_words & skill_keywords
-    return len(overlap) >= 2
-
 
 # ── Importers ─────────────────────────────────────────────────────────────
 
@@ -662,63 +555,6 @@ class RelevanceFilter:
             )
 
         return examples
-
-
-def _parse_scoring_json(text: str) -> Optional[dict]:
-    """Extract a JSON object from LLM scoring output.
-
-    Strategy:
-      1. Try direct json.loads (handles clean LLM output)
-      2. Fall back to regex extraction (handles text-wrapped or fenced JSON)
-
-    Returns:
-        Parsed dict or None if no valid JSON found.
-    """
-    if not text:
-        return None
-
-    # Fast path: LLM returned clean JSON
-    try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
-    except json.JSONDecodeError:
-        pass
-
-    # Slow path: find balanced {...} block using brace counting.
-    # Simple regex like r'\{[^}]+\}' breaks on nested braces
-    # (e.g. "handle {edge} cases" in a string value).
-    start = text.find('{')
-    if start == -1:
-        return None
-
-    depth = 0
-    in_string = False
-    escape_next = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if escape_next:
-            escape_next = False
-            continue
-        if ch == '\\' and in_string:
-            escape_next = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except json.JSONDecodeError:
-                    return None
-
-    return None
 
 
 # ── Orchestration ─────────────────────────────────────────────────────────

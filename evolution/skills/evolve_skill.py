@@ -9,9 +9,10 @@ import json
 import os
 import sys
 import time
-from pathlib import Path
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Sequence
 
 import click
 import dspy
@@ -23,8 +24,9 @@ from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import skill_fitness_metric
-from evolution.core.constraints import ConstraintValidator
+from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dspy_runtime import harden_dspy_cache
+from evolution.core.benchmark_gate import evaluate_report
 from evolution.core.run_report import build_run_report
 from evolution.skills.skill_module import (
     SkillModule,
@@ -37,11 +39,51 @@ from evolution.skills.skill_module import (
 
 console = Console()
 
-# Default per-request timeout for every LiteLLM call DSPy makes. Without an
-# explicit value, silent provider/gateway drops can hang the whole optimization
-# loop indefinitely. Override with LITELLM_REQUEST_TIMEOUT.
-litellm.request_timeout = float(os.environ.get("LITELLM_REQUEST_TIMEOUT", "90"))
-harden_dspy_cache()
+DEFAULT_LITELLM_REQUEST_TIMEOUT = 90.0
+
+
+@dataclass
+class DeploymentDecision:
+    """Final deployability verdict plus machine-readable reasons."""
+
+    deployable: bool
+    reasons: list[str]
+
+
+@dataclass
+class EvolutionRunResult:
+    """Inspectable filesystem outputs from a completed evolution run."""
+
+    output_dir: Path
+    metrics_path: Path
+    run_report_path: Path
+    deployable: bool
+    deployment_reasons: list[str]
+    promotion_gate_path: Path | None = None
+
+
+def _request_timeout_from_env() -> float:
+    raw_timeout = os.environ.get("LITELLM_REQUEST_TIMEOUT")
+    if raw_timeout is None:
+        return DEFAULT_LITELLM_REQUEST_TIMEOUT
+    try:
+        return float(raw_timeout)
+    except ValueError:
+        return DEFAULT_LITELLM_REQUEST_TIMEOUT
+
+
+def configure_runtime() -> None:
+    """Apply runtime-only LiteLLM/DSPy safety configuration.
+
+    Keep imports side-effect-light so tests, ``--help``, and static tooling do not
+    fail because of malformed operator environment variables.
+    """
+
+    # Default per-request timeout for every LiteLLM call DSPy makes. Without an
+    # explicit value, silent provider/gateway drops can hang the whole optimization
+    # loop indefinitely. Override with LITELLM_REQUEST_TIMEOUT.
+    litellm.request_timeout = _request_timeout_from_env()
+    harden_dspy_cache()
 
 
 def build_gepa_optimizer(
@@ -131,6 +173,32 @@ def _metric_score(metric_result) -> float:
     return float(metric_result)
 
 
+def decide_deployment(
+    *,
+    baseline_text: str,
+    evolved_text: str,
+    improvement: float,
+    constraints_passed: bool,
+    tests_ran: bool,
+    tests_passed: bool | None = None,
+    require_tests: bool = True,
+) -> DeploymentDecision:
+    """Return a conservative final deployment decision with explicit reasons."""
+    reasons: list[str] = []
+    if not constraints_passed:
+        reasons.append("constraints_failed")
+    if improvement <= 0:
+        reasons.append("no_positive_holdout_delta")
+    if baseline_text.strip() == evolved_text.strip():
+        reasons.append("no_skill_body_diff")
+    if require_tests:
+        if not tests_ran:
+            reasons.append("tests_not_run")
+        elif tests_passed is not True:
+            reasons.append("tests_failed")
+    return DeploymentDecision(deployable=not reasons, reasons=reasons)
+
+
 def should_deploy_evolution(
     *,
     baseline_text: str,
@@ -138,14 +206,62 @@ def should_deploy_evolution(
     improvement: float,
     constraints_passed: bool,
 ) -> bool:
-    """Conservative final gate before recommending an evolved artifact."""
-    if not constraints_passed:
-        return False
-    if improvement <= 0:
-        return False
-    if baseline_text.strip() == evolved_text.strip():
-        return False
-    return True
+    """Backward-compatible boolean wrapper around ``decide_deployment``."""
+    return decide_deployment(
+        baseline_text=baseline_text,
+        evolved_text=evolved_text,
+        improvement=improvement,
+        constraints_passed=constraints_passed,
+        tests_ran=True,
+        require_tests=False,
+    ).deployable
+
+
+def run_optional_pytest_gate(
+    *,
+    constraints: list[ConstraintResult],
+    validator: ConstraintValidator,
+    config: EvolutionConfig,
+) -> ConstraintResult | None:
+    """Run the advertised pytest gate when explicitly enabled."""
+    if not config.run_pytest:
+        return None
+    test_result = validator.run_test_suite(config.hermes_agent_path)
+    constraints.append(test_result)
+    return test_result
+
+
+def apply_optional_pytest_gate(
+    *,
+    constraints_passed: bool,
+    constraints: list[ConstraintResult],
+    validator: ConstraintValidator,
+    config: EvolutionConfig,
+) -> bool:
+    """Backward-compatible boolean wrapper for the optional pytest gate."""
+    test_result = run_optional_pytest_gate(
+        constraints=constraints,
+        validator=validator,
+        config=config,
+    )
+    if test_result is None:
+        return constraints_passed
+    return constraints_passed and test_result.passed
+
+
+def write_promotion_gate_result(
+    report_path: Path,
+    *,
+    benchmark_commands: Sequence[str] = (),
+) -> Path:
+    """Evaluate and save the opt-in post-run promotion gate report."""
+    gate_result = evaluate_report(
+        Path(report_path),
+        benchmark_commands=list(benchmark_commands),
+    )
+    output_path = Path(report_path).parent / "promotion_gate.json"
+    output_path.write_text(json.dumps(gate_result.to_dict(), indent=2))
+    return output_path
 
 
 def evolve(
@@ -158,8 +274,12 @@ def evolve(
     hermes_repo: Optional[str] = None,
     run_tests: bool = False,
     dry_run: bool = False,
-):
+    promotion_gate: bool = False,
+    benchmark_commands: Sequence[str] = (),
+) -> EvolutionRunResult | None:
     """Main evolution function — orchestrates the full optimization loop."""
+
+    configure_runtime()
 
     config = EvolutionConfig(
         iterations=iterations,
@@ -189,7 +309,7 @@ def evolve(
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would generate eval dataset (source: {eval_source})")
         console.print(f"  Would run GEPA optimization ({iterations} iterations)")
-        console.print("  Would validate constraints and create PR")
+        console.print("  Would validate constraints and write local output")
         return
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
@@ -324,13 +444,23 @@ def evolve(
             all_pass = False
 
     if not all_pass:
-        console.print("[red]✗ Evolved skill FAILED constraints — not deploying[/red]")
-        # Still save for inspection
+        console.print("[red]✗ Evolved skill FAILED constraints — not deployable[/red]")
+        # Still save a quick inspection copy; the normal report/output path below
+        # is also written so failures have structured evidence.
         output_path = Path("output") / skill_name / "evolved_FAILED.md"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(evolved_full)
         console.print(f"  Saved failed variant to {output_path}")
-        return
+
+    artifact_constraints_passed = all_pass
+    test_result = run_optional_pytest_gate(
+        constraints=evolved_constraints,
+        validator=validator,
+        config=config,
+    )
+    all_pass = artifact_constraints_passed and (
+        test_result.passed if test_result is not None else True
+    )
 
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     console.print(f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]")
@@ -353,12 +483,15 @@ def evolve(
     avg_baseline = sum(baseline_scores) / max(1, len(baseline_scores))
     avg_evolved = sum(evolved_scores) / max(1, len(evolved_scores))
     improvement = avg_evolved - avg_baseline
-    deployable = should_deploy_evolution(
+    deployment_decision = decide_deployment(
         baseline_text=skill["body"],
         evolved_text=evolved_body,
         improvement=improvement,
-        constraints_passed=all_pass,
+        constraints_passed=artifact_constraints_passed,
+        tests_ran=test_result is not None,
+        tests_passed=None if test_result is None else test_result.passed,
     )
+    deployable = deployment_decision.deployable
 
     # ── 9. Report results ───────────────────────────────────────────────
     table = Table(title="Evolution Results")
@@ -383,6 +516,12 @@ def evolve(
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
     table.add_row("Iterations", "", str(iterations), "")
     table.add_row("Deployable", "", "yes" if deployable else "no", "")
+    table.add_row(
+        "Decision Reasons",
+        "",
+        ", ".join(deployment_decision.reasons) or "none",
+        "",
+    )
 
     console.print()
     console.print(table)
@@ -415,9 +554,14 @@ def evolve(
         "holdout_examples": len(dataset.holdout),
         "elapsed_seconds": elapsed,
         "constraints_passed": all_pass,
+        "artifact_constraints_passed": artifact_constraints_passed,
+        "tests_ran": test_result is not None,
+        "tests_passed": None if test_result is None else test_result.passed,
         "deployable": deployable,
+        "deployment_reasons": deployment_decision.reasons,
     }
-    (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    metrics_path = output_dir / "metrics.json"
+    metrics_path.write_text(json.dumps(metrics, indent=2))
 
     run_report = build_run_report(
         target_type="skill",
@@ -429,7 +573,16 @@ def evolve(
         constraints_passed=all_pass,
         metrics=metrics,
     )
-    (output_dir / "run_report.json").write_text(json.dumps(run_report, indent=2))
+    run_report_path = output_dir / "run_report.json"
+    run_report_path.write_text(json.dumps(run_report, indent=2))
+
+    promotion_gate_path: Path | None = None
+    if promotion_gate:
+        promotion_gate_path = write_promotion_gate_result(
+            run_report_path,
+            benchmark_commands=benchmark_commands,
+        )
+        console.print(f"  Promotion gate saved to {promotion_gate_path}")
 
     console.print(f"\n  Output saved to {output_dir}/")
 
@@ -440,7 +593,17 @@ def evolve(
         console.print("\n[yellow]⚠ Evolution produced no skill-body diff — not deployable[/yellow]")
     else:
         console.print(f"\n[yellow]⚠ Evolution is not deployable (change: {improvement:+.3f})[/yellow]")
+        console.print(f"  Reasons: {', '.join(deployment_decision.reasons)}")
         console.print("  Try: more iterations, better eval dataset, or different optimizer model")
+
+    return EvolutionRunResult(
+        output_dir=output_dir,
+        metrics_path=metrics_path,
+        run_report_path=run_report_path,
+        deployable=deployable,
+        deployment_reasons=deployment_decision.reasons,
+        promotion_gate_path=promotion_gate_path,
+    )
 
 
 @click.command()
@@ -453,8 +616,22 @@ def evolve(
 @click.option("--eval-model", default="openai/gpt-4.1-mini", help="Model for evaluations")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo")
 @click.option("--run-tests", is_flag=True, help="Run full pytest suite as constraint gate")
+@click.option("--promotion-gate", is_flag=True, help="Evaluate run_report.json with conservative promotion gate")
+@click.option("--benchmark-command", multiple=True, help="Extra local benchmark command to run during promotion gate")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run):
+def main(
+    skill,
+    iterations,
+    eval_source,
+    dataset_path,
+    optimizer_model,
+    eval_model,
+    hermes_repo,
+    run_tests,
+    promotion_gate,
+    benchmark_command,
+    dry_run,
+):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     evolve(
         skill_name=skill,
@@ -466,6 +643,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_mod
         hermes_repo=hermes_repo,
         run_tests=run_tests,
         dry_run=dry_run,
+        promotion_gate=promotion_gate,
+        benchmark_commands=benchmark_command,
     )
 
 

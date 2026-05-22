@@ -4,6 +4,8 @@
 
 A standalone optimization pipeline that systematically improves Hermes Agent's performance by evolving skills, prompts, tool descriptions, and agent configurations using automated optimization loops. Lives in its own repo (`NousResearch/hermes-agent-self-evolution`), operates ON hermes-agent — not part of it.
 
+**Current implementation note:** today this repo is a local Phase-1 skill experiment harness. It writes inspectable outputs under `output/`, not PR branches, and Phase 2+ commands are roadmap-only until implemented.
+
 Three complementary engines, unified under one workflow:
 
 | Engine | What It Optimizes | License | Integration |
@@ -121,7 +123,7 @@ Evaluation Dataset Builder
     │    Best Valid Variant
     │        │
     ▼        ▼
-Git Branch + PR (with diff, metrics, before/after comparison)
+Local output now; future Git Branch + PR
     │
     ▼
 Human Review & Merge
@@ -133,7 +135,7 @@ Human Review & Merge
 
 ### Where It Lives
 
-Hermes Agent Self-Evolution lives in its own repo (`NousResearch/hermes-agent-self-evolution`), separate from hermes-agent. It pip-installs or clones hermes-agent to access its infrastructure, and outputs PRs against the hermes-agent repo.
+Hermes Agent Self-Evolution lives in its own repo (`NousResearch/hermes-agent-self-evolution`), separate from hermes-agent. The current implementation reads a Hermes Agent checkout and writes local experiment outputs. PR creation is a roadmap capability, not a current default behavior.
 
 ```
 hermes-agent-self-evolution/             # Standalone repo
@@ -147,8 +149,8 @@ hermes-agent-self-evolution/             # Standalone repo
 │   │   ├── dataset_builder.py          # Eval dataset generation (synthetic, SessionDB mining)
 │   │   ├── fitness.py                  # Fitness functions (LLM-as-judge, rubrics, length penalties)
 │   │   ├── constraints.py              # Constraint validators (char limits, caching compat, test suite)
-│   │   ├── benchmark_gate.py           # Benchmark gating (run TBLite/YC-Bench, check regression)
-│   │   └── pr_builder.py              # Auto-generate PR with metrics, diffs, comparison
+│   │   ├── benchmark_gate.py           # Opt-in post-run promotion/benchmark gating
+│   │   └── pr_builder.py              # Planned: auto-generate PR with metrics, diffs, comparison
 │   │
 │   ├── skills/                         # Phase 1: Skill evolution
 │   │   ├── __init__.py
@@ -167,45 +169,46 @@ hermes-agent-self-evolution/             # Standalone repo
 └── tests/                              # Test suite
 ```
 
-### How It's Invoked
+### Invocation: current vs roadmap
+
+Current working Phase-1 command:
 
 ```bash
-# Clone and install
+# Clone and install with a supported Python (<3.14)
 git clone https://github.com/NousResearch/hermes-agent-self-evolution.git
 cd hermes-agent-self-evolution
-pip install -e ".[dev]"
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
 
 # Point at hermes-agent repo (auto-detected from ~/.hermes/hermes-agent or env var)
 export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
-# Phase 1: Evolve a skill
+# Phase 1: local skill experiment
 python -m evolution.skills.evolve_skill \
     --skill github-code-review \
-    --iterations 10 \
-    --eval-source synthetic         # or: sessiondb, golden, auto
-
-# Phase 2: Evolve tool descriptions
-python -m evolution.tools.evolve_tool_descriptions \
-    --iterations 5 \
-    --benchmark-gate tblite-fast
-
-# Phase 3: Evolve a system prompt section
-python -m evolution.prompts.evolve_prompt_section \
-    --section MEMORY_GUIDANCE \
-    --iterations 5
-
-# Phase 4: Evolve tool code (uses Darwinian Evolver CLI)
-python -m evolution.code.evolve_tool_code \
-    --tool file_tools \
-    --bug-issue 742 \
-    --iterations 10
-
-# All commands output a PR branch + summary against hermes-agent. Human merges.
+    --iterations 3 \
+    --eval-source synthetic \
+    --run-tests \
+    --promotion-gate
 ```
+
+Roadmap-only examples, not implemented in this repo yet:
+
+```bash
+hermes evolve skill github-code-review --iterations 10
+hermes evolve compare github-code-review --version latest
+hermes evolve deploy github-code-review --version 3
+python -m evolution.tools.evolve_tool_descriptions --iterations 5
+python -m evolution.prompts.evolve_prompt_section --section MEMORY_GUIDANCE --iterations 5
+python -m evolution.code.evolve_tool_code --tool file_tools --bug-issue 742 --iterations 10
+```
+
+Current output is local (`output/<skill>/<timestamp>/`). It is not a PR branch and it is not applied to live Hermes skills automatically.
 
 ### Relationship to hermes-agent
 
-**hermes-agent-self-evolution operates ON hermes-agent, not inside it.** Zero changes to the agent repo are needed. It reads from the hermes-agent codebase and writes evolved versions to git branches, creating PRs for human review.
+**hermes-agent-self-evolution operates ON hermes-agent, not inside it.** Zero changes to the agent repo are needed. It reads from the hermes-agent codebase and writes local artifacts for human review. Future PR automation should stay explicit and human-reviewed.
 
 | hermes-agent Component | How Self-Evolution Uses It |
 |------------------------|-------------------|
@@ -215,7 +218,7 @@ python -m evolution.code.evolve_tool_code \
 | `hermes_state.py` (SessionDB) | Mine real usage for eval data |
 | `agent/prompt_builder.py` | Read current prompt sections (read-only) |
 | `tools/registry.py` | Read current tool descriptions (read-only) |
-| `skills/` directory | Read current skills, write evolved versions to branch |
+| `skills/` directory | Read current skills; current output stays local unless copied by a human |
 
 ---
 
@@ -337,23 +340,36 @@ If a phase doesn't produce meaningful improvements (evolved variants aren't bett
    - Captures execution traces (trajectories) for GEPA's reflective analysis
    - Saves snapshots for pause/resume
 
-4. **Comparison & deployment** — Side-by-side evaluation:
+4. **Comparison & deployment decision** — Side-by-side evaluation:
    - Runs baseline vs optimized on held-out test set
    - Shows diff of what changed
-   - Commits improved version with evolution metadata
+   - Writes local `metrics.json` and `run_report.json`
+   - Reports `deployable: yes/no` with explicit reasons
+   - Does not commit or apply the improved version automatically
 
-**CLI interface:**
+**Current CLI interface:**
 ```bash
-# Evolve a skill with auto-generated eval data from session history
-hermes evolve skill github-code-review --iterations 10
+# Evolve a skill with synthetic eval data
+python -m evolution.skills.evolve_skill \
+  --skill github-code-review \
+  --iterations 3 \
+  --eval-source synthetic \
+  --run-tests \
+  --promotion-gate
 
 # Evolve with a custom evaluation dataset
-hermes evolve skill arxiv --dataset eval_tasks.jsonl --iterations 5
+python -m evolution.skills.evolve_skill \
+  --skill arxiv \
+  --eval-source golden \
+  --dataset-path datasets/skills/arxiv \
+  --iterations 3
+```
 
-# Compare baseline vs evolved
+Roadmap-only, not implemented yet:
+
+```bash
+hermes evolve skill github-code-review --iterations 10
 hermes evolve compare github-code-review --version latest
-
-# Deploy evolved version
 hermes evolve deploy github-code-review --version 3
 ```
 
