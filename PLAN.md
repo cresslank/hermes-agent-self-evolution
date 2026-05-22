@@ -154,7 +154,7 @@ hermes-agent-self-evolution/             # Standalone repo
 │   │
 │   ├── skills/                         # Phase 1: Skill evolution
 │   │   ├── __init__.py
-│   │   ├── evolve_skill.py            # Main entry: python -m evolution.skills.evolve_skill --skill <name>
+│   │   ├── evolve_skill.py            # Main entry: hase-evolve-skill --skill <name>
 │   │   └── skill_module.py            # Wraps SKILL.md as DSPy module
 │   │
 │   ├── tools/                          # Phase 2: Tool description evolution
@@ -185,11 +185,24 @@ python -m pip install -e ".[dev]"
 export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
 # Phase 1: local skill experiment
-python -m evolution.skills.evolve_skill \
+hase-evolve-skill \
     --skill github-code-review \
     --iterations 3 \
     --eval-source synthetic \
     --run-tests \
+    --promotion-gate
+```
+
+First disposable fixture experiment:
+
+```bash
+hase-evolve-skill \
+    --skill-path tests/fixtures/hermes-agent/skills/test/toy-summarizer/SKILL.md \
+    --iterations 1 \
+    --eval-source golden \
+    --dataset-path examples/toy-summarizer/golden \
+    --output-dir output \
+    --run-name first-toy-run \
     --promotion-gate
 ```
 
@@ -204,7 +217,7 @@ python -m evolution.prompts.evolve_prompt_section --section MEMORY_GUIDANCE --it
 python -m evolution.code.evolve_tool_code --tool file_tools --bug-issue 742 --iterations 10
 ```
 
-Current output is local (`output/<skill>/<timestamp>/`). It is not a PR branch and it is not applied to live Hermes skills automatically.
+Current output is local (`output/<skill>/<run-name-or-timestamp>/`, plus a per-skill `latest` symlink). It is not a PR branch and it is not applied to live Hermes skills automatically.
 
 ### Relationship to hermes-agent
 
@@ -350,7 +363,7 @@ If a phase doesn't produce meaningful improvements (evolved variants aren't bett
 **Current CLI interface:**
 ```bash
 # Evolve a skill with synthetic eval data
-python -m evolution.skills.evolve_skill \
+hase-evolve-skill \
   --skill github-code-review \
   --iterations 3 \
   --eval-source synthetic \
@@ -358,7 +371,7 @@ python -m evolution.skills.evolve_skill \
   --promotion-gate
 
 # Evolve with a custom evaluation dataset
-python -m evolution.skills.evolve_skill \
+hase-evolve-skill \
   --skill arxiv \
   --eval-source golden \
   --dataset-path datasets/skills/arxiv \

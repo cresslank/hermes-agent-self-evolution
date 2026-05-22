@@ -86,16 +86,20 @@ def test_cli_wires_gate_options_to_evolve(monkeypatch, tmp_path):
     assert calls == [
         {
             "skill_name": "toy-summarizer",
+            "skill_path": None,
             "iterations": 2,
             "eval_source": "golden",
             "dataset_path": str(tmp_path / "golden"),
             "optimizer_model": "openai/gpt-4.1",
             "eval_model": "openai/gpt-4.1-mini",
             "hermes_repo": str(tmp_path / "hermes-agent"),
+            "output_dir": None,
+            "run_name": None,
             "run_tests": True,
             "dry_run": True,
             "promotion_gate": True,
             "benchmark_commands": ("python -m pytest tests/skills",),
+            "model_smoke": False,
         }
     ]
 
@@ -120,3 +124,25 @@ def test_write_promotion_gate_result_saves_gate_report(tmp_path):
     assert '"passed": true' in saved
     assert '"failures": []' in saved
     assert '"benchmark_commands": []' in saved
+
+
+def test_write_promotion_gate_result_redacts_benchmark_commands(tmp_path):
+    report_path = tmp_path / "run_report.json"
+    report_path.write_text(
+        '{"target":{"type":"skill","name":"toy"},'
+        '"baseline":{"size_bytes":100,"score":0.4},'
+        '"optimized":{"size_bytes":110,"score":0.6},'
+        '"scores":{"holdout_delta":0.2},'
+        '"constraints":{"all_passed":true}}'
+    )
+    benchmark_command = "OPENAI_API_KEY=sk-testkey123456 echo --token tokenleak123 ok"
+
+    result_path = evolve_skill.write_promotion_gate_result(
+        report_path,
+        benchmark_commands=[benchmark_command],
+    )
+
+    saved = result_path.read_text()
+    assert "sk-testkey123456" not in saved
+    assert "tokenleak123" not in saved
+    assert "[REDACTED]" in saved

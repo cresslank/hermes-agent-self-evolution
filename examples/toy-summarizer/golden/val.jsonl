@@ -1,0 +1,1 @@
+{"task_input":"Summarize: The patch removes unused imports from the CLI module.","expected_behavior":"State in one concise sentence that the patch removes unused CLI imports.","difficulty":"easy","category":"code-summary","source":"golden"}

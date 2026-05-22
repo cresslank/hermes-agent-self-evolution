@@ -12,7 +12,7 @@ This is **not** an autonomous self-improvement system. It does not write directl
 | Phase 1 gates | Partial but explicit | Size/growth/frontmatter checks run. `--run-tests` now runs the target Hermes repo pytest suite when requested. Promotion gates are opt-in. |
 | External session import | Prototype usable, privacy-sensitive | Claude Code defaults to prompt-only history. Full transcript sources require explicit importer choices and should be treated as local/private data. |
 | Phase 2+: tool descriptions, prompts, code evolution, continuous loop | Planned only | Package directories may exist, but user-facing commands are not implemented. |
-| PR/deploy automation | Not implemented | Output is local under `output/<skill>/<timestamp>/`; humans review diffs before applying anything. |
+| PR/deploy automation | Not implemented | Output is local under `output/<skill>/<run-name-or-timestamp>/`; humans review diffs before applying anything. |
 
 ## Quick Start
 
@@ -23,21 +23,41 @@ python3.11 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e ".[dev]"
 
-# Point at a Hermes Agent repo. If omitted, the tool tries ~/.hermes/hermes-agent.
+# Point at a Hermes Agent repo when using --skill. If omitted, the tool tries ~/.hermes/hermes-agent.
 export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
-# Check setup without model calls or writes beyond normal import/cache behavior.
-python -m evolution.skills.evolve_skill \
-  --skill github-code-review \
+# Check setup without model calls or writes. --dry-run may still read local dataset files for shape validation; --skill-path is safest for copied/fixture skills.
+hase-evolve-skill \
+  --skill-path tests/fixtures/hermes-agent/skills/test/toy-summarizer/SKILL.md \
   --iterations 1 \
-  --eval-source synthetic \
+  --eval-source golden \
+  --dataset-path examples/toy-summarizer/golden \
+  --output-dir output \
+  --run-name preflight-toy \
   --dry-run
 ```
 
-Run a local experiment only after you have provider credentials/config for the selected LiteLLM model:
+For an optional auth/provider smoke during dry-run, add `--model-smoke`; this makes one tiny live model call per configured model and may incur provider cost.
+
+Run the first disposable local experiment only after you have provider credentials/config for the selected LiteLLM model:
 
 ```bash
-python -m evolution.skills.evolve_skill \
+hase-evolve-skill \
+  --skill-path tests/fixtures/hermes-agent/skills/test/toy-summarizer/SKILL.md \
+  --iterations 1 \
+  --eval-source golden \
+  --dataset-path examples/toy-summarizer/golden \
+  --optimizer-model openrouter/google/gemini-2.5-flash \
+  --eval-model openrouter/google/gemini-2.5-flash \
+  --output-dir output \
+  --run-name first-toy-run \
+  --promotion-gate
+```
+
+For a named installed Hermes skill, use `--skill` instead:
+
+```bash
+hase-evolve-skill \
   --skill github-code-review \
   --iterations 3 \
   --eval-source synthetic \
@@ -45,28 +65,38 @@ python -m evolution.skills.evolve_skill \
   --promotion-gate
 ```
 
-Outputs are written to `output/<skill>/<timestamp>/`:
+Outputs are written to `output/<skill>/<run-name-or-timestamp>/`:
 
 - `baseline_skill.md`
 - `evolved_skill.md`
 - `metrics.json`
 - `run_report.json`
+- `command.txt`
+- `resolved_config.json`
 - `promotion_gate.json` when `--promotion-gate` is used
+
+The per-skill `latest` symlink points at the most recent completed or failed named run for quick inspection.
 
 ## Evaluation Data
 
 ```bash
 # Synthetic data from the selected judge/eval model.
-python -m evolution.skills.evolve_skill --skill github-code-review --eval-source synthetic
+hase-evolve-skill --skill github-code-review --eval-source synthetic
 
 # Hand-curated split directory or JSONL.
-python -m evolution.skills.evolve_skill \
+hase-evolve-skill \
+  --skill-path tests/fixtures/hermes-agent/skills/test/toy-summarizer/SKILL.md \
+  --eval-source golden \
+  --dataset-path examples/toy-summarizer/golden
+
+# Hand-curated split for an installed/named skill.
+hase-evolve-skill \
   --skill github-code-review \
   --eval-source golden \
   --dataset-path datasets/skills/github-code-review
 
 # Mine local tool/session history. Treat this as private data.
-python -m evolution.skills.evolve_skill --skill github-code-review --eval-source sessiondb
+hase-evolve-skill --skill github-code-review --eval-source sessiondb
 ```
 
 ## Guardrails

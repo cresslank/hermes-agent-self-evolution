@@ -7,7 +7,8 @@ Usage:
 
 import json
 import os
-import sys
+import re
+import shlex
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -60,6 +61,25 @@ class EvolutionRunResult:
     deployable: bool
     deployment_reasons: list[str]
     promotion_gate_path: Path | None = None
+
+
+class OptimizerExecutionError(RuntimeError):
+    """Raised when optimizer execution fails after setup has succeeded."""
+
+    def __init__(self, message: str, *, output_dir: Path | None = None):
+        super().__init__(message)
+        self.output_dir = output_dir
+
+
+@dataclass
+class ResolvedRunTarget:
+    """Skill target and output paths resolved before model calls begin."""
+
+    skill_path: Path
+    skill_name: str
+    output_root: Path
+    run_name: str
+    output_dir: Path
 
 
 def _request_timeout_from_env() -> float:
@@ -115,6 +135,407 @@ def build_gepa_optimizer(
             continue
     assert last_error is not None
     raise last_error
+
+
+def _unique_models(models: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for model in models:
+        if model and model not in seen:
+            unique.append(model)
+            seen.add(model)
+    return unique
+
+
+def run_model_smoke_check(models: Sequence[str]) -> None:
+    """Make one tiny DSPy call per unique model to catch auth/provider issues early."""
+    for model in _unique_models(models):
+        lm = dspy.LM(model)
+        predictor = dspy.Predict("question -> answer")
+        with dspy.context(lm=lm):
+            predictor(question="Reply with exactly OK.")
+
+
+def _provider_env_vars_for_model(model: str) -> list[str]:
+    lower = model.lower()
+    if lower.startswith("openrouter/"):
+        return ["OPENROUTER_API_KEY"]
+    if lower.startswith("openai/"):
+        return ["OPENAI_API_KEY"]
+    if lower.startswith("anthropic/"):
+        return ["ANTHROPIC_API_KEY"]
+    if lower.startswith("google/") or lower.startswith("gemini/"):
+        return ["GOOGLE_API_KEY", "GEMINI_API_KEY"]
+    if lower.startswith("deepseek/"):
+        return ["DEEPSEEK_API_KEY"]
+    if lower.startswith("xai/") or lower.startswith("grok/"):
+        return ["XAI_API_KEY"]
+    return []
+
+
+def _provider_key_status(model: str) -> str:
+    env_vars = _provider_env_vars_for_model(model)
+    if not env_vars:
+        return "unknown"
+    return "yes" if any(os.environ.get(name) for name in env_vars) else "no"
+
+
+def _dspy_disk_cache_status() -> str:
+    return "enabled" if os.environ.get("HERMES_SELF_EVOLUTION_ENABLE_DISK_CACHE") == "1" else "disabled"
+
+
+def _safe_relative(path: Path, base: Path) -> str:
+    try:
+        return str(path.relative_to(base))
+    except ValueError:
+        return str(path)
+
+
+def _slug(value: str, *, kind: str = "path component") -> str:
+    raw = str(value).strip()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip(".-_")
+    slug = re.sub(r"-+", "-", slug)
+    if not slug:
+        raise ValueError(f"unsafe {kind}: {value!r}")
+    return slug
+
+
+def _resolve_skill_path(
+    *,
+    skill_name: str | None,
+    skill_path: str | None,
+    config: EvolutionConfig,
+) -> Path:
+    if skill_name and skill_path:
+        raise ValueError("Specify only one of --skill or --skill-path")
+    if skill_path:
+        path = Path(skill_path).expanduser()
+        if not path.exists():
+            raise FileNotFoundError(f"Skill path does not exist: {path}")
+        if path.is_dir():
+            path = path / "SKILL.md"
+        if path.name != "SKILL.md" or not path.is_file():
+            raise FileNotFoundError(f"Expected a SKILL.md file, got: {path}")
+        return path.resolve()
+
+    if not skill_name:
+        raise ValueError("Specify either --skill or --skill-path")
+
+    found = find_skill(skill_name, config.hermes_agent_path)
+    if not found:
+        raise FileNotFoundError(f"Skill '{skill_name}' not found in {config.hermes_agent_path / 'skills'}")
+    return found.resolve()
+
+
+def _resolve_run_target(
+    *,
+    skill: dict,
+    skill_name: str | None,
+    skill_path: Path,
+    config: EvolutionConfig,
+    output_dir: str | None,
+    run_name: str | None,
+) -> ResolvedRunTarget:
+    resolved_skill_name = skill.get("name") or skill_name or skill_path.parent.name
+    output_root = Path(output_dir).expanduser() if output_dir else config.output_dir
+    skill_slug = _slug(resolved_skill_name, kind="skill name")
+    resolved_run_name = _slug(run_name, kind="run name") if run_name else datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = output_root / skill_slug / resolved_run_name
+    return ResolvedRunTarget(
+        skill_path=skill_path,
+        skill_name=resolved_skill_name,
+        output_root=output_root,
+        run_name=resolved_run_name,
+        output_dir=run_dir,
+    )
+
+
+def _load_eval_dataset(
+    *,
+    eval_source: str,
+    dataset_path: Optional[str],
+    skill_name: str,
+    skill_raw: str,
+    config: EvolutionConfig,
+    eval_model: str,
+) -> EvalDataset:
+    if eval_source == "golden" and dataset_path:
+        return GoldenDatasetLoader.load(Path(dataset_path))
+    if eval_source == "sessiondb":
+        save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
+        return build_dataset_from_external(
+            skill_name=skill_name,
+            skill_text=skill_raw,
+            sources=["claude-code", "copilot", "hermes"],
+            output_path=save_path,
+            model=eval_model,
+        )
+    if eval_source == "synthetic":
+        builder = SyntheticDatasetBuilder(config)
+        dataset = builder.generate(
+            artifact_text=skill_raw,
+            artifact_type="skill",
+        )
+        save_path = Path("datasets") / "skills" / skill_name
+        dataset.save(save_path)
+        return dataset
+    if dataset_path:
+        return EvalDataset.load(Path(dataset_path))
+    raise ValueError("Specify --dataset-path or use --eval-source synthetic")
+
+
+def _preview_dataset_shape(
+    *,
+    eval_source: str,
+    dataset_path: Optional[str],
+    config: EvolutionConfig,
+) -> str:
+    if dataset_path and (eval_source == "golden" or Path(dataset_path).exists()):
+        dataset = GoldenDatasetLoader.load(Path(dataset_path)) if eval_source == "golden" else EvalDataset.load(Path(dataset_path))
+        return f"{len(dataset.train)}/{len(dataset.val)}/{len(dataset.holdout)}"
+    if eval_source == "synthetic":
+        n = config.eval_dataset_size
+        n_train = max(1, int(n * config.train_ratio))
+        n_val = max(1, int(n * config.val_ratio))
+        n_holdout = max(0, n - n_train - n_val)
+        return f"{n_train}/{n_val}/{n_holdout} planned"
+    return "unknown until import"
+
+
+def _estimate_model_calls(
+    *,
+    iterations: int,
+    eval_source: str,
+    dataset_shape: str,
+) -> str:
+    if eval_source == "synthetic":
+        return f"~{iterations + 2}+"
+    if dataset_shape.endswith("planned") or dataset_shape == "unknown until import":
+        return f"~{iterations}+"
+    try:
+        _train, _val, holdout = [int(part) for part in dataset_shape.split("/")]
+    except ValueError:
+        return f"~{iterations}+"
+    return f"~{iterations + (holdout * 2)}"
+
+
+def _print_preflight(
+    *,
+    target: ResolvedRunTarget,
+    skill: dict,
+    eval_source: str,
+    dataset_path: Optional[str],
+    optimizer_model: str,
+    eval_model: str,
+    iterations: int,
+    run_tests: bool,
+    promotion_gate: bool,
+    config: EvolutionConfig,
+) -> None:
+    dataset_shape = _preview_dataset_shape(
+        eval_source=eval_source,
+        dataset_path=dataset_path,
+        config=config,
+    )
+    console.print("\n[bold green]DRY RUN — preflight only.[/bold green]")
+    console.print(f"  Target skill: {target.skill_name}")
+    console.print(f"  Skill path: {target.skill_path}")
+    console.print(f"  Skill size: {len(skill['raw']):,} chars")
+    console.print(f"  Output dir: {target.output_dir}")
+    console.print(f"  Eval source: {eval_source}")
+    console.print(f"  Train/val/holdout: {dataset_shape}")
+    console.print(f"  Optimizer model: {optimizer_model} (key detected: {_provider_key_status(optimizer_model)})")
+    console.print(f"  Eval model: {eval_model} (key detected: {_provider_key_status(eval_model)})")
+    console.print(f"  DSPy disk cache: {_dspy_disk_cache_status()}")
+    console.print(f"  Will run target tests: {'yes' if run_tests else 'no'}")
+    console.print(f"  Promotion gate: {'yes' if promotion_gate else 'no'}")
+    console.print("  Would validate constraints and write local output")
+    console.print(
+        f"  Estimated model calls: {_estimate_model_calls(iterations=iterations, eval_source=eval_source, dataset_shape=dataset_shape)}"
+    )
+
+
+_SECRET_REDACTIONS = [
+    (re.compile(r"(?i)(authorization:\s*bearer\s+)([^\s'\"]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(--(?:api[-_]?key|secret|password|passwd|token)(?:\s+|=))([^\s'\"]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(api[_-]?key|secret|password|passwd|token)(\s*[:=]\s*)(['\"]?)([^'\"\s,;]+)"), r"\1\2\3[REDACTED]"),
+    (re.compile(r"\b(?:sk|pk|rk|hf|ghp|github_pat)-[A-Za-z0-9._-]{8,}\b"), "[REDACTED]"),
+]
+
+
+def _redact_sensitive_cli_text(value: str) -> str:
+    redacted = value
+    for pattern, replacement in _SECRET_REDACTIONS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def _redact_metadata_value(value):
+    if isinstance(value, str):
+        return _redact_sensitive_cli_text(value)
+    if isinstance(value, (list, tuple)):
+        return [_redact_metadata_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_metadata_value(item) for key, item in value.items()}
+    return value
+
+
+def _format_replay_command(
+    *,
+    skill_name: str | None,
+    skill_path: str | None,
+    iterations: int,
+    eval_source: str,
+    dataset_path: Optional[str],
+    optimizer_model: str,
+    eval_model: str,
+    hermes_repo: Optional[str],
+    run_tests: bool,
+    promotion_gate: bool,
+    benchmark_commands: Sequence[str],
+    output_dir: Optional[str],
+    run_name: Optional[str],
+) -> str:
+    parts = ["hase-evolve-skill"]
+    if skill_path:
+        parts.extend(["--skill-path", skill_path])
+    elif skill_name:
+        parts.extend(["--skill", skill_name])
+    parts.extend(["--iterations", str(iterations), "--eval-source", eval_source])
+    if dataset_path:
+        parts.extend(["--dataset-path", dataset_path])
+    parts.extend(["--optimizer-model", optimizer_model, "--eval-model", eval_model])
+    if hermes_repo:
+        parts.extend(["--hermes-repo", hermes_repo])
+    if output_dir:
+        parts.extend(["--output-dir", output_dir])
+    if run_name:
+        parts.extend(["--run-name", run_name])
+    if run_tests:
+        parts.append("--run-tests")
+    if promotion_gate:
+        parts.append("--promotion-gate")
+    for command in benchmark_commands:
+        parts.extend(["--benchmark-command", _redact_sensitive_cli_text(command)])
+    return " ".join(shlex.quote(_redact_sensitive_cli_text(part)) for part in parts)
+
+
+def _write_run_metadata(
+    *,
+    target: ResolvedRunTarget,
+    command_text: str,
+    skill_name: str | None,
+    skill_path: str | None,
+    iterations: int,
+    eval_source: str,
+    dataset_path: Optional[str],
+    optimizer_model: str,
+    eval_model: str,
+    hermes_repo: Optional[str],
+    run_tests: bool,
+    promotion_gate: bool,
+    benchmark_commands: Sequence[str],
+    output_dir: Optional[str],
+) -> None:
+    target.output_dir.mkdir(parents=True, exist_ok=True)
+    (target.output_dir / "command.txt").write_text(_redact_sensitive_cli_text(command_text) + "\n")
+    resolved_config = {
+        "skill_name": target.skill_name,
+        "requested_skill_name": skill_name,
+        "skill_path": str(target.skill_path),
+        "requested_skill_path": skill_path,
+        "iterations": iterations,
+        "eval_source": eval_source,
+        "dataset_path": dataset_path,
+        "optimizer_model": optimizer_model,
+        "eval_model": eval_model,
+        "hermes_repo": hermes_repo,
+        "run_tests": run_tests,
+        "promotion_gate": promotion_gate,
+        "benchmark_commands": list(benchmark_commands),
+        "output_dir": str(Path(output_dir).expanduser() if output_dir else target.output_root),
+        "run_name": target.run_name,
+        "resolved_output_dir": str(target.output_dir),
+    }
+    (target.output_dir / "resolved_config.json").write_text(json.dumps(_redact_metadata_value(resolved_config), indent=2))
+
+
+def _update_latest_pointer(target: ResolvedRunTarget) -> None:
+    latest = target.output_root / _slug(target.skill_name, kind="skill name") / "latest"
+    if latest.is_symlink() or latest.is_file():
+        latest.unlink()
+    if latest.exists():
+        return
+    latest.symlink_to(target.output_dir.resolve(), target_is_directory=True)
+
+
+def _write_failed_run_report(
+    *,
+    target: ResolvedRunTarget,
+    skill: dict,
+    stage: str,
+    error: Exception,
+) -> Path:
+    target.output_dir.mkdir(parents=True, exist_ok=True)
+    (target.output_dir / "baseline_skill.md").write_text(skill["raw"])
+    report = {
+        "run_status": "failed",
+        "failure_stage": stage,
+        "error_type": type(error).__name__,
+        "error_message": _redact_sensitive_cli_text(str(error)),
+        "target": {"type": "skill", "name": target.skill_name, "path": str(target.skill_path)},
+        "timestamp": datetime.now().isoformat(),
+    }
+    path = target.output_dir / "run_report.json"
+    path.write_text(json.dumps(report, indent=2))
+    return path
+
+
+def _is_gepa_api_compat_error(exc: Exception) -> bool:
+    if isinstance(exc, TypeError):
+        message = str(exc).lower()
+        return "unexpected" in message or "required positional" in message or "got an invalid" in message
+    if isinstance(exc, AttributeError):
+        return "gepa" in str(exc).lower()
+    return False
+
+
+def run_optimizer(
+    *,
+    baseline_module: SkillModule,
+    trainset: list,
+    valset: list,
+    iterations: int,
+    optimizer_model: str,
+):
+    """Run GEPA, falling back to MIPRO only for GEPA availability/API drift."""
+    try:
+        optimizer = build_gepa_optimizer(
+            iterations=iterations,
+            optimizer_model=optimizer_model,
+            metric=skill_fitness_metric,
+        )
+    except Exception as exc:
+        if not _is_gepa_api_compat_error(exc):
+            raise OptimizerExecutionError(f"GEPA setup failed: {exc}") from exc
+        console.print(f"[yellow]GEPA API unavailable ({exc}), falling back to MIPROv2[/yellow]")
+        optimizer = dspy.MIPROv2(
+            metric=skill_fitness_metric,
+            auto="light",
+        )
+        try:
+            return optimizer.compile(baseline_module, trainset=trainset)
+        except Exception as fallback_exc:
+            raise OptimizerExecutionError(f"MIPROv2 execution failed: {fallback_exc}") from fallback_exc
+
+    try:
+        return optimizer.compile(
+            baseline_module,
+            trainset=trainset,
+            valset=valset,
+        )
+    except Exception as exc:
+        raise OptimizerExecutionError(f"Optimizer execution failed: {exc}") from exc
 
 
 def _candidate_instruction_texts(module) -> list[str]:
@@ -260,12 +681,12 @@ def write_promotion_gate_result(
         benchmark_commands=list(benchmark_commands),
     )
     output_path = Path(report_path).parent / "promotion_gate.json"
-    output_path.write_text(json.dumps(gate_result.to_dict(), indent=2))
+    output_path.write_text(json.dumps(_redact_metadata_value(gate_result.to_dict()), indent=2))
     return output_path
 
 
 def evolve(
-    skill_name: str,
+    skill_name: Optional[str] = None,
     iterations: int = 10,
     eval_source: str = "synthetic",
     dataset_path: Optional[str] = None,
@@ -276,6 +697,10 @@ def evolve(
     dry_run: bool = False,
     promotion_gate: bool = False,
     benchmark_commands: Sequence[str] = (),
+    skill_path: Optional[str] = None,
+    output_dir: Optional[str] = None,
+    run_name: Optional[str] = None,
+    model_smoke: bool = False,
 ) -> EvolutionRunResult | None:
     """Main evolution function — orchestrates the full optimization loop."""
 
@@ -290,65 +715,104 @@ def evolve(
     )
     if hermes_repo:
         config.hermes_agent_path = Path(hermes_repo)
+    if output_dir:
+        config.output_dir = Path(output_dir).expanduser()
 
-    # ── 1. Find and load the skill ──────────────────────────────────────
-    console.print(f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]\n")
+    skill_file_path = _resolve_skill_path(
+        skill_name=skill_name,
+        skill_path=skill_path,
+        config=config,
+    )
+    skill = load_skill(skill_file_path)
+    target = _resolve_run_target(
+        skill=skill,
+        skill_name=skill_name,
+        skill_path=skill_file_path,
+        config=config,
+        output_dir=output_dir,
+        run_name=run_name,
+    )
+    command_text = _format_replay_command(
+        skill_name=skill_name,
+        skill_path=skill_path,
+        iterations=iterations,
+        eval_source=eval_source,
+        dataset_path=dataset_path,
+        optimizer_model=optimizer_model,
+        eval_model=eval_model,
+        hermes_repo=hermes_repo,
+        run_tests=run_tests,
+        promotion_gate=promotion_gate,
+        benchmark_commands=benchmark_commands,
+        output_dir=output_dir,
+        run_name=run_name,
+    )
 
-    skill_path = find_skill(skill_name, config.hermes_agent_path)
-    if not skill_path:
-        console.print(f"[red]✗ Skill '{skill_name}' not found in {config.hermes_agent_path / 'skills'}[/red]")
-        sys.exit(1)
-
-    skill = load_skill(skill_path)
-    console.print(f"  Loaded: {skill_path.relative_to(config.hermes_agent_path)}")
-    console.print(f"  Name: {skill['name']}")
+    # ── 1. Load the skill ────────────────────────────────────────────────
+    console.print(
+        f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — "
+        f"Evolving skill: [bold]{target.skill_name}[/bold]\n"
+    )
+    console.print(f"  Loaded: {_safe_relative(skill_file_path, config.hermes_agent_path)}")
+    console.print(f"  Name: {target.skill_name}")
     console.print(f"  Size: {len(skill['raw']):,} chars")
     console.print(f"  Description: {skill['description'][:80]}...")
 
     if dry_run:
-        console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
-        console.print(f"  Would generate eval dataset (source: {eval_source})")
-        console.print(f"  Would run GEPA optimization ({iterations} iterations)")
-        console.print("  Would validate constraints and write local output")
-        return
+        _print_preflight(
+            target=target,
+            skill=skill,
+            eval_source=eval_source,
+            dataset_path=dataset_path,
+            optimizer_model=optimizer_model,
+            eval_model=eval_model,
+            iterations=iterations,
+            run_tests=run_tests,
+            promotion_gate=promotion_gate,
+            config=config,
+        )
+        if model_smoke:
+            console.print("\n[bold]Running model smoke check[/bold]")
+            run_model_smoke_check([optimizer_model, eval_model])
+            console.print("  [green]✓ Model smoke check completed[/green]")
+        return None
+
+    _write_run_metadata(
+        target=target,
+        command_text=command_text,
+        skill_name=skill_name,
+        skill_path=skill_path,
+        iterations=iterations,
+        eval_source=eval_source,
+        dataset_path=dataset_path,
+        optimizer_model=optimizer_model,
+        eval_model=eval_model,
+        hermes_repo=hermes_repo,
+        run_tests=run_tests,
+        promotion_gate=promotion_gate,
+        benchmark_commands=benchmark_commands,
+        output_dir=output_dir,
+    )
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
-
-    if eval_source == "golden" and dataset_path:
-        dataset = GoldenDatasetLoader.load(Path(dataset_path))
-        console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
-    elif eval_source == "sessiondb":
-        save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
-        dataset = build_dataset_from_external(
-            skill_name=skill_name,
-            skill_text=skill["raw"],
-            sources=["claude-code", "copilot", "hermes"],
-            output_path=save_path,
-            model=eval_model,
-        )
-        if not dataset.all_examples:
-            console.print("[red]✗ No relevant examples found from session history[/red]")
-            sys.exit(1)
-        console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
-    elif eval_source == "synthetic":
-        builder = SyntheticDatasetBuilder(config)
-        dataset = builder.generate(
-            artifact_text=skill["raw"],
-            artifact_type="skill",
-        )
-        # Save for reuse
-        save_path = Path("datasets") / "skills" / skill_name
-        dataset.save(save_path)
+    dataset = _load_eval_dataset(
+        eval_source=eval_source,
+        dataset_path=dataset_path,
+        skill_name=target.skill_name,
+        skill_raw=skill["raw"],
+        config=config,
+        eval_model=eval_model,
+    )
+    if not dataset.all_examples:
+        raise ValueError("No evaluation examples available")
+    if eval_source == "synthetic":
         console.print(f"  Generated {len(dataset.all_examples)} synthetic examples")
-        console.print(f"  Saved to {save_path}/")
-    elif dataset_path:
-        dataset = EvalDataset.load(Path(dataset_path))
-        console.print(f"  Loaded dataset: {len(dataset.all_examples)} examples")
+        console.print(f"  Saved to {Path('datasets') / 'skills' / target.skill_name}/")
+    elif eval_source == "sessiondb":
+        console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
     else:
-        console.print("[red]✗ Specify --dataset-path or use --eval-source synthetic[/red]")
-        sys.exit(1)
-
+        console.print(f"  Loaded dataset: {len(dataset.all_examples)} examples")
     console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
 
     # ── 3. Validate constraints on baseline ─────────────────────────────
@@ -376,45 +840,34 @@ def evolve(
     console.print(f"  Optimizer model: {optimizer_model}")
     console.print(f"  Eval model: {eval_model}")
 
-    # Configure DSPy
     lm = dspy.LM(eval_model)
     dspy.configure(lm=lm)
-
-    # Create the baseline skill module
     baseline_module = SkillModule(skill["body"])
-
-    # Prepare DSPy examples
     trainset = dataset.to_dspy_examples("train")
     valset = dataset.to_dspy_examples("val")
 
     # ── 5. Run GEPA optimization ────────────────────────────────────────
     console.print(f"\n[bold cyan]Running GEPA optimization ({iterations} iterations)...[/bold cyan]\n")
-
     start_time = time.time()
 
     try:
-        optimizer = build_gepa_optimizer(
-            iterations=iterations,
-            optimizer_model=optimizer_model,
-            metric=skill_fitness_metric,
-        )
-
-        optimized_module = optimizer.compile(
-            baseline_module,
+        optimized_module = run_optimizer(
+            baseline_module=baseline_module,
             trainset=trainset,
             valset=valset,
+            iterations=iterations,
+            optimizer_model=optimizer_model,
         )
-    except Exception as e:
-        # Fall back to MIPROv2 if GEPA isn't available in this DSPy version
-        console.print(f"[yellow]GEPA not available ({e}), falling back to MIPROv2[/yellow]")
-        optimizer = dspy.MIPROv2(
-            metric=skill_fitness_metric,
-            auto="light",
+    except OptimizerExecutionError as exc:
+        report_error = exc.__cause__ or exc
+        _write_failed_run_report(
+            target=target,
+            skill=skill,
+            stage="optimizer",
+            error=report_error,
         )
-        optimized_module = optimizer.compile(
-            baseline_module,
-            trainset=trainset,
-        )
+        _update_latest_pointer(target)
+        raise OptimizerExecutionError(str(exc), output_dir=target.output_dir) from report_error
 
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
@@ -445,12 +898,10 @@ def evolve(
 
     if not all_pass:
         console.print("[red]✗ Evolved skill FAILED constraints — not deployable[/red]")
-        # Still save a quick inspection copy; the normal report/output path below
-        # is also written so failures have structured evidence.
-        output_path = Path("output") / skill_name / "evolved_FAILED.md"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(evolved_full)
-        console.print(f"  Saved failed variant to {output_path}")
+        failed_path = target.output_root / _slug(target.skill_name) / "evolved_FAILED.md"
+        failed_path.parent.mkdir(parents=True, exist_ok=True)
+        failed_path.write_text(evolved_full)
+        console.print(f"  Saved failed variant to {failed_path}")
 
     artifact_constraints_passed = all_pass
     test_result = run_optional_pytest_gate(
@@ -470,7 +921,6 @@ def evolve(
     baseline_scores = []
     evolved_scores = []
     for ex in holdout_examples:
-        # Score baseline
         with dspy.context(lm=lm):
             baseline_pred = baseline_module(task_input=ex.task_input)
             baseline_score = skill_fitness_metric(ex, baseline_pred)
@@ -527,20 +977,13 @@ def evolve(
     console.print(table)
 
     # ── 10. Save output ─────────────────────────────────────────────────
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = Path("output") / skill_name / timestamp
-    output_dir.mkdir(parents=True, exist_ok=True)
+    (target.output_dir / "evolved_skill.md").write_text(evolved_full)
+    (target.output_dir / "baseline_skill.md").write_text(skill["raw"])
 
-    # Save evolved skill
-    (output_dir / "evolved_skill.md").write_text(evolved_full)
-
-    # Save baseline for comparison
-    (output_dir / "baseline_skill.md").write_text(skill["raw"])
-
-    # Save metrics
     metrics = {
-        "skill_name": skill_name,
-        "timestamp": timestamp,
+        "skill_name": target.skill_name,
+        "timestamp": target.run_name,
+        "run_name": target.run_name,
         "iterations": iterations,
         "optimizer_model": optimizer_model,
         "eval_model": eval_model,
@@ -560,12 +1003,12 @@ def evolve(
         "deployable": deployable,
         "deployment_reasons": deployment_decision.reasons,
     }
-    metrics_path = output_dir / "metrics.json"
+    metrics_path = target.output_dir / "metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2))
 
     run_report = build_run_report(
         target_type="skill",
-        target_name=skill_name,
+        target_name=target.skill_name,
         baseline_text=skill["body"],
         optimized_text=evolved_body,
         baseline_score=avg_baseline,
@@ -573,7 +1016,9 @@ def evolve(
         constraints_passed=all_pass,
         metrics=metrics,
     )
-    run_report_path = output_dir / "run_report.json"
+    run_report["run_status"] = "completed"
+    run_report["run_name"] = target.run_name
+    run_report_path = target.output_dir / "run_report.json"
     run_report_path.write_text(json.dumps(run_report, indent=2))
 
     promotion_gate_path: Path | None = None
@@ -584,11 +1029,13 @@ def evolve(
         )
         console.print(f"  Promotion gate saved to {promotion_gate_path}")
 
-    console.print(f"\n  Output saved to {output_dir}/")
+    _update_latest_pointer(target)
+    console.print(f"\n  Output saved to {target.output_dir}/")
 
     if deployable:
-        console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({improvement/max(0.001, avg_baseline)*100:+.1f}%)[/bold green]")
-        console.print(f"  Review the diff: diff {output_dir}/baseline_skill.md {output_dir}/evolved_skill.md")
+        pct = improvement / max(0.001, avg_baseline) * 100
+        console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({pct:+.1f}%)[/bold green]")
+        console.print(f"  Review the diff: diff {target.output_dir}/baseline_skill.md {target.output_dir}/evolved_skill.md")
     elif skill["body"].strip() == evolved_body.strip():
         console.print("\n[yellow]⚠ Evolution produced no skill-body diff — not deployable[/yellow]")
     else:
@@ -597,7 +1044,7 @@ def evolve(
         console.print("  Try: more iterations, better eval dataset, or different optimizer model")
 
     return EvolutionRunResult(
-        output_dir=output_dir,
+        output_dir=target.output_dir,
         metrics_path=metrics_path,
         run_report_path=run_report_path,
         deployable=deployable,
@@ -607,44 +1054,60 @@ def evolve(
 
 
 @click.command()
-@click.option("--skill", required=True, help="Name of the skill to evolve")
+@click.option("--skill", default=None, help="Name of the skill to evolve")
+@click.option("--skill-path", default=None, type=click.Path(exists=True), help="Path to a copied or fixture SKILL.md")
 @click.option("--iterations", default=10, help="Number of GEPA iterations")
 @click.option("--eval-source", default="synthetic", type=click.Choice(["synthetic", "golden", "sessiondb"]),
               help="Source for evaluation dataset")
-@click.option("--dataset-path", default=None, help="Path to existing eval dataset (JSONL)")
+@click.option("--dataset-path", default=None, help="Path to existing eval dataset (JSONL or split directory)")
 @click.option("--optimizer-model", default="openai/gpt-4.1", help="Model for GEPA reflections")
 @click.option("--eval-model", default="openai/gpt-4.1-mini", help="Model for evaluations")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo")
+@click.option("--output-dir", default=None, help="Root directory for run outputs")
+@click.option("--run-name", default=None, help="Stable name for this run instead of a timestamp")
 @click.option("--run-tests", is_flag=True, help="Run full pytest suite as constraint gate")
 @click.option("--promotion-gate", is_flag=True, help="Evaluate run_report.json with conservative promotion gate")
 @click.option("--benchmark-command", multiple=True, help="Extra local benchmark command to run during promotion gate")
+@click.option("--model-smoke", is_flag=True, help="During --dry-run, make one tiny model call per configured model")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 def main(
     skill,
+    skill_path,
     iterations,
     eval_source,
     dataset_path,
     optimizer_model,
     eval_model,
     hermes_repo,
+    output_dir,
+    run_name,
     run_tests,
     promotion_gate,
     benchmark_command,
+    model_smoke,
     dry_run,
 ):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
+    if skill and skill_path:
+        raise click.UsageError("Specify only one of --skill or --skill-path")
+    if not skill and not skill_path:
+        raise click.UsageError("Specify either --skill or --skill-path")
     evolve(
         skill_name=skill,
+        skill_path=skill_path,
         iterations=iterations,
         eval_source=eval_source,
         dataset_path=dataset_path,
         optimizer_model=optimizer_model,
         eval_model=eval_model,
         hermes_repo=hermes_repo,
+        output_dir=output_dir,
+        run_name=run_name,
         run_tests=run_tests,
         dry_run=dry_run,
         promotion_gate=promotion_gate,
         benchmark_commands=benchmark_command,
+        model_smoke=model_smoke,
     )
 
 

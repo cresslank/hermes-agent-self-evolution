@@ -42,6 +42,10 @@ darwinian = [
 Homepage = "https://github.com/NousResearch/hermes-agent-self-evolution"
 Repository = "https://github.com/NousResearch/hermes-agent-self-evolution"
 
+[project.scripts]
+hase-evolve-skill = "evolution.skills.evolve_skill:main"
+hase-import-sessions = "evolution.core.external_importers:main"
+
 [tool.setuptools.packages.find]
 include = ["evolution*"]
 
