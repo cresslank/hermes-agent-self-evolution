@@ -45,7 +45,12 @@ DEFAULT_LITELLM_REQUEST_TIMEOUT = 90.0
 
 @dataclass
 class DeploymentDecision:
-    """Final deployability verdict plus machine-readable reasons."""
+    """Candidate-readiness verdict plus machine-readable reasons.
+
+    The field names remain deploy/deployment-shaped for compatibility with
+    existing metrics and tests; they mean "ready for human review", not live
+    application or publication.
+    """
 
     deployable: bool
     reasons: list[str]
@@ -53,7 +58,11 @@ class DeploymentDecision:
 
 @dataclass
 class EvolutionRunResult:
-    """Inspectable filesystem outputs from a completed evolution run."""
+    """Inspectable filesystem outputs from a completed candidate run.
+
+    ``deployable`` and ``deployment_reasons`` are legacy compatibility fields
+    for candidate-readiness status. This harness never applies live changes.
+    """
 
     output_dir: Path
     metrics_path: Path
@@ -348,7 +357,7 @@ def _print_preflight(
     console.print(f"  Eval model: {eval_model} (key detected: {_provider_key_status(eval_model)})")
     console.print(f"  DSPy disk cache: {_dspy_disk_cache_status()}")
     console.print(f"  Will run target tests: {'yes' if run_tests else 'no'}")
-    console.print(f"  Promotion gate: {'yes' if promotion_gate else 'no'}")
+    console.print(f"  Candidate review gate (--promotion-gate): {'yes' if promotion_gate else 'no'}")
     console.print("  Would validate constraints and write local output")
     console.print(
         f"  Estimated model calls: {_estimate_model_calls(iterations=iterations, eval_source=eval_source, dataset_shape=dataset_shape)}"
@@ -604,7 +613,7 @@ def decide_deployment(
     tests_passed: bool | None = None,
     require_tests: bool = True,
 ) -> DeploymentDecision:
-    """Return a conservative final deployment decision with explicit reasons."""
+    """Return a conservative candidate-readiness decision with explicit reasons."""
     reasons: list[str] = []
     if not constraints_passed:
         reasons.append("constraints_failed")
@@ -627,7 +636,11 @@ def should_deploy_evolution(
     improvement: float,
     constraints_passed: bool,
 ) -> bool:
-    """Backward-compatible boolean wrapper around ``decide_deployment``."""
+    """Backward-compatible boolean wrapper around ``decide_deployment``.
+
+    The return value is a legacy candidate-readiness flag, not permission to
+    write to live skills or publish anything.
+    """
     return decide_deployment(
         baseline_text=baseline_text,
         evolved_text=evolved_text,
@@ -675,7 +688,7 @@ def write_promotion_gate_result(
     *,
     benchmark_commands: Sequence[str] = (),
 ) -> Path:
-    """Evaluate and save the opt-in post-run promotion gate report."""
+    """Evaluate and save the opt-in post-run candidate gate report."""
     gate_result = evaluate_report(
         Path(report_path),
         benchmark_commands=list(benchmark_commands),
@@ -750,8 +763,8 @@ def evolve(
 
     # ── 1. Load the skill ────────────────────────────────────────────────
     console.print(
-        f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — "
-        f"Evolving skill: [bold]{target.skill_name}[/bold]\n"
+        f"\n[bold cyan]🧬 Hermes Agent Skill Candidate Harness[/bold cyan] — "
+        f"Generating candidate for skill: [bold]{target.skill_name}[/bold]\n"
     )
     console.print(f"  Loaded: {_safe_relative(skill_file_path, config.hermes_agent_path)}")
     console.print(f"  Name: {target.skill_name}")
@@ -897,7 +910,7 @@ def evolve(
             all_pass = False
 
     if not all_pass:
-        console.print("[red]✗ Evolved skill FAILED constraints — not deployable[/red]")
+        console.print("[red]✗ Candidate FAILED constraints — not ready for review[/red]")
         failed_path = target.output_root / _slug(target.skill_name) / "evolved_FAILED.md"
         failed_path.parent.mkdir(parents=True, exist_ok=True)
         failed_path.write_text(evolved_full)
@@ -965,7 +978,7 @@ def evolve(
     )
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
     table.add_row("Iterations", "", str(iterations), "")
-    table.add_row("Deployable", "", "yes" if deployable else "no", "")
+    table.add_row("Candidate Ready", "", "yes" if deployable else "no", "")
     table.add_row(
         "Decision Reasons",
         "",
@@ -1000,6 +1013,8 @@ def evolve(
         "artifact_constraints_passed": artifact_constraints_passed,
         "tests_ran": test_result is not None,
         "tests_passed": None if test_result is None else test_result.passed,
+        # Legacy keys retained for compatibility. They mean candidate readiness,
+        # not live deployment or automatic application.
         "deployable": deployable,
         "deployment_reasons": deployment_decision.reasons,
     }
@@ -1027,19 +1042,19 @@ def evolve(
             run_report_path,
             benchmark_commands=benchmark_commands,
         )
-        console.print(f"  Promotion gate saved to {promotion_gate_path}")
+        console.print(f"  Candidate review gate saved to {promotion_gate_path}")
 
     _update_latest_pointer(target)
     console.print(f"\n  Output saved to {target.output_dir}/")
 
     if deployable:
         pct = improvement / max(0.001, avg_baseline) * 100
-        console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({pct:+.1f}%)[/bold green]")
+        console.print(f"\n[bold green]✓ Candidate improved holdout score by {improvement:+.3f} ({pct:+.1f}%)[/bold green]")
         console.print(f"  Review the diff: diff {target.output_dir}/baseline_skill.md {target.output_dir}/evolved_skill.md")
     elif skill["body"].strip() == evolved_body.strip():
-        console.print("\n[yellow]⚠ Evolution produced no skill-body diff — not deployable[/yellow]")
+        console.print("\n[yellow]⚠ Candidate produced no skill-body diff — not ready for review[/yellow]")
     else:
-        console.print(f"\n[yellow]⚠ Evolution is not deployable (change: {improvement:+.3f})[/yellow]")
+        console.print(f"\n[yellow]⚠ Candidate is not ready for review (change: {improvement:+.3f})[/yellow]")
         console.print(f"  Reasons: {', '.join(deployment_decision.reasons)}")
         console.print("  Try: more iterations, better eval dataset, or different optimizer model")
 
@@ -1066,8 +1081,12 @@ def evolve(
 @click.option("--output-dir", default=None, help="Root directory for run outputs")
 @click.option("--run-name", default=None, help="Stable name for this run instead of a timestamp")
 @click.option("--run-tests", is_flag=True, help="Run full pytest suite as constraint gate")
-@click.option("--promotion-gate", is_flag=True, help="Evaluate run_report.json with conservative promotion gate")
-@click.option("--benchmark-command", multiple=True, help="Extra local benchmark command to run during promotion gate")
+@click.option(
+    "--promotion-gate",
+    is_flag=True,
+    help="Evaluate conservative candidate review gate; does not deploy or apply changes",
+)
+@click.option("--benchmark-command", multiple=True, help="Extra local benchmark command to run during candidate review gate")
 @click.option("--model-smoke", is_flag=True, help="During --dry-run, make one tiny model call per configured model")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 def main(
@@ -1087,7 +1106,7 @@ def main(
     model_smoke,
     dry_run,
 ):
-    """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
+    """Generate a local Hermes Agent skill candidate using DSPy + GEPA optimization."""
     if skill and skill_path:
         raise click.UsageError("Specify only one of --skill or --skill-path")
     if not skill and not skill_path:

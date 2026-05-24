@@ -1,1 +1,1 @@
-{"task_input":"Summarize: The main point is that promotion gates need explicit reasons.","expected_behavior":"Mention the main point and say that promotion gates need explicit reasons.","difficulty":"medium","category":"main-point","source":"golden"}
+{"task_input":"Summarize: The main point is that candidate review gates need explicit reasons.","expected_behavior":"Mention the main point and say that candidate review gates need explicit reasons.","difficulty":"medium","category":"main-point","source":"golden"}

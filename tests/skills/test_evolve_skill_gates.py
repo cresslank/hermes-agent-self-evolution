@@ -1,4 +1,4 @@
-"""Tests for optional promotion/test gates in the skill evolution flow."""
+"""Tests for optional candidate/test gates in the skill evolution flow."""
 
 from pathlib import Path
 
@@ -102,6 +102,15 @@ def test_cli_wires_gate_options_to_evolve(monkeypatch, tmp_path):
             "model_smoke": False,
         }
     ]
+
+
+def test_promotion_gate_help_is_candidate_review_language():
+    result = CliRunner().invoke(evolve_skill.main, ["--help"])
+
+    assert result.exit_code == 0
+    assert "--promotion-gate" in result.output
+    assert "candidate review gate" in result.output
+    assert "does not deploy or apply changes" in result.output
 
 
 def test_write_promotion_gate_result_saves_gate_report(tmp_path):

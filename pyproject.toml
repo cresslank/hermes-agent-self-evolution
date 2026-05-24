@@ -5,21 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hermes-agent-self-evolution"
 version = "0.1.0"
-description = "Evolutionary self-improvement for Hermes Agent — optimize skills, prompts, tool descriptions, and code using DSPy + GEPA"
+description = "Local Hermes Agent skill-text candidate harness using DSPy/GEPA"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10,<3.14"
 authors = [
     {name = "Nous Research", email = "team@nousresearch.com"},
 ]
-keywords = ["llm", "optimization", "evolution", "dspy", "gepa", "hermes", "agent"]
+keywords = ["llm", "skill-optimization", "dspy", "gepa", "hermes"]
 
 dependencies = [
     # dspy[optuna] pulls in optuna, which DSPy's MIPROv2 fallback requires.
     "dspy[optuna]>=3.0.0",
     "litellm>=1.0.0",
-    "openai>=1.0.0",
-    "pyyaml>=6.0",
     "click>=8.0",
     "rich>=13.0",
 ]
@@ -27,15 +25,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
-    "pytest-asyncio>=0.21",
     "ruff>=0.6",
     "pip-audit>=2.7",
-]
-report = [
-    "reportlab>=4.0",
-]
-darwinian = [
-    "darwinian-evolver",
 ]
 
 [project.urls]

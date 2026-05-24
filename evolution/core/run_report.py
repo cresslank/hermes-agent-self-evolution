@@ -17,7 +17,7 @@ def build_run_report(
     constraints_passed: bool,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the JSON-serializable report consumed by promotion gates."""
+    """Build the JSON-serializable report consumed by candidate gates."""
     holdout_delta = float(optimized_score) - float(baseline_score)
     return {
         "schema_version": 1,

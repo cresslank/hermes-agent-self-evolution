@@ -1,4 +1,4 @@
-"""Conservative benchmark/promotion gate for evolution run reports."""
+"""Conservative benchmark/candidate gate for evolution run reports."""
 
 from __future__ import annotations
 

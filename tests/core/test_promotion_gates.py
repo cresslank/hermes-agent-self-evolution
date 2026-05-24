@@ -1,4 +1,4 @@
-"""Tests for conservative evolution promotion gates and run reports."""
+"""Tests for conservative evolution candidate gates and run reports."""
 
 import json
 

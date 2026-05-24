@@ -1,13 +1,13 @@
-"""Import session data from external AI tools into golden eval datasets.
+"""Import private/local AI-tool sessions into skill eval datasets.
 
-Bridges the gap between existing tool usage (Claude Code, GitHub Copilot)
-and Hermes self-evolution by mining real session history for skill-relevant
-evaluation examples. Solves the cold-start problem: new Hermes users don't
-have golden datasets, but they do have session history from tools they
-already use.
+These importers are an experimental data-source path for the local skill
+candidate harness. They can mine real session history for skill-relevant
+evaluation examples, but transcript-derived examples may contain local/private
+user or assistant content and may be sent to the selected relevance-scoring LLM.
+Prefer hand-curated golden JSONL when evidence must be shareable.
 
 Supported sources:
-  - Claude Code (~/.claude/history.jsonl) — user inputs only
+  - Claude Code (~/.claude/history.jsonl) — user inputs only by default
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
   - Hermes Agent (~/.hermes/sessions/*.json) — user + assistant + tool context
 
