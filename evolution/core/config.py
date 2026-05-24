@@ -6,14 +6,13 @@ from dataclasses import dataclass, field
 
 @dataclass
 class EvolutionConfig:
-    """Configuration for a self-evolution optimization run."""
+    """Configuration for a local skill candidate generation run."""
 
     # hermes-agent repo path
     hermes_agent_path: Path = field(default_factory=lambda: get_hermes_agent_path())
 
     # Optimization parameters
     iterations: int = 10
-    population_size: int = 5
 
     # LLM configuration
     optimizer_model: str = "openai/gpt-4.1"  # Model for GEPA reflections
@@ -22,8 +21,6 @@ class EvolutionConfig:
 
     # Constraints
     max_skill_size: int = 15_000  # 15KB default
-    max_tool_desc_size: int = 500  # chars
-    max_param_desc_size: int = 200  # chars
     max_prompt_growth: float = 0.2  # 20% max growth over baseline
 
     # Eval dataset
@@ -34,12 +31,9 @@ class EvolutionConfig:
 
     # Benchmark gating
     run_pytest: bool = True
-    run_tblite: bool = False  # Expensive — opt-in
-    tblite_regression_threshold: float = 0.02  # Max 2% regression allowed
 
     # Output
     output_dir: Path = field(default_factory=lambda: Path("./output"))
-    create_pr: bool = True
 
 
 def get_hermes_agent_path() -> Path:

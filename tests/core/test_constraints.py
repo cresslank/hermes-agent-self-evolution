@@ -21,13 +21,10 @@ class TestSizeConstraints:
         assert not result.passed
         assert "exceeded" in result.message
 
-    def test_tool_description_under_limit(self, validator):
-        result = validator._check_size("Search files by content", "tool_description")
-        assert result.passed
-
-    def test_tool_description_over_limit(self, validator):
+    def test_tool_description_is_out_of_scope(self, validator):
         result = validator._check_size("x" * 600, "tool_description")
         assert not result.passed
+        assert result.constraint_name == "artifact_type"
 
 
 class TestGrowthConstraints:

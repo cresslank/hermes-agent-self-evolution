@@ -1,6 +1,6 @@
 # Supply Chain and Runtime Checks
 
-This project has broad, fast-moving LLM dependencies. Treat dependency checks as a local operating discipline, not a one-time badge.
+This project has broad, fast-moving LLM dependencies. Direct runtime, build, and dev dependencies are exact-pinned in `pyproject.toml`; treat refreshes and audit checks as a local operating discipline, not a one-time badge.
 
 ## Install-path check
 
@@ -8,9 +8,9 @@ Use Socket Firewall around dependency fetches when validating a fresh environmen
 
 ```bash
 TMPDIR_RUN=$(mktemp -d)
-python3.11 -m venv "$TMPDIR_RUN/venv"
-PIP_CACHE_DIR="$TMPDIR_RUN/pip-cache" sfw "$TMPDIR_RUN/venv/bin/python" -m pip install '.[dev]'
-"$TMPDIR_RUN/venv/bin/python" -m pytest -q
+PYTHONPATH= python3.11 -m venv "$TMPDIR_RUN/venv"
+PYTHONPATH= PIP_CACHE_DIR="$TMPDIR_RUN/pip-cache" sfw "$TMPDIR_RUN/venv/bin/python" -m pip install '.[dev]'
+PYTHONPATH= "$TMPDIR_RUN/venv/bin/python" -m pytest -q
 rm -rf "$TMPDIR_RUN"
 ```
 
@@ -23,15 +23,19 @@ Use the supported Python range (`>=3.10,<3.14`) when auditing. A local `python3`
 Recommended local audit shape:
 
 ```bash
-python3.11 -m venv /tmp/hermes-se-audit
-/tmp/hermes-se-audit/bin/python -m pip install -e '.[dev]'
-/tmp/hermes-se-audit/bin/python -m pip install pip-audit
-/tmp/hermes-se-audit/bin/pip-audit -s osv
+PYTHONPATH= python3.11 -m venv /tmp/hermes-se-audit
+PYTHONPATH= /tmp/hermes-se-audit/bin/python -m pip install -e '.[dev]'
+PYTHONPATH= /tmp/hermes-se-audit/bin/python -m pip install pip-audit
+PYTHONPATH= /tmp/hermes-se-audit/bin/pip-audit -s osv
 ```
+
+## Pin refresh policy
+
+Current pins were selected from the latest non-prerelease PyPI releases compatible with the supported Python range (`>=3.10,<3.14`) and then checked with `pip-audit -s osv` in a fresh environment. Refresh pins intentionally: update `pyproject.toml`, install in a clean venv, run the local gates, and audit the resolved environment before keeping the new pins.
 
 ## Known residual risk
 
-DSPy currently pulls `diskcache==5.6.3` in common resolutions. If OSV reports `CVE-2025-69872`, that is a transitive dependency finding, not a fixed package version.
+DSPy currently pulls `diskcache==5.6.3`, and `5.6.3` is also the latest PyPI release at the time these pins were refreshed. If OSV reports `CVE-2025-69872`, that is an unresolved transitive dependency finding from DSPy rather than a direct dependency pin with a newer fixed release available.
 
 This repo mitigates that runtime path by disabling DSPy disk cache by default through `harden_dspy_cache()`. Disk cache only turns back on when an operator explicitly sets:
 

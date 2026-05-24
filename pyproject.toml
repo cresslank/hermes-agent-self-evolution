@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools==82.0.1", "wheel==0.47.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -16,17 +16,17 @@ keywords = ["llm", "skill-optimization", "dspy", "gepa", "hermes"]
 
 dependencies = [
     # dspy[optuna] pulls in optuna, which DSPy's MIPROv2 fallback requires.
-    "dspy[optuna]>=3.0.0",
-    "litellm>=1.0.0",
-    "click>=8.0",
-    "rich>=13.0",
+    "dspy[optuna]==3.2.1",
+    "litellm==1.85.1",
+    "click==8.4.1",
+    "rich==15.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0",
-    "ruff>=0.6",
-    "pip-audit>=2.7",
+    "pytest==9.0.3",
+    "ruff==0.15.14",
+    "pip-audit==2.10.0",
 ]
 
 [project.urls]

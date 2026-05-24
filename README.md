@@ -115,9 +115,9 @@ For a fresh dependency path through Socket Firewall:
 
 ```bash
 TMPDIR_RUN=$(mktemp -d)
-python3.11 -m venv "$TMPDIR_RUN/venv"
-PIP_CACHE_DIR="$TMPDIR_RUN/pip-cache" sfw "$TMPDIR_RUN/venv/bin/python" -m pip install '.[dev]'
-"$TMPDIR_RUN/venv/bin/python" -m pytest -q
+PYTHONPATH= python3.11 -m venv "$TMPDIR_RUN/venv"
+PYTHONPATH= PIP_CACHE_DIR="$TMPDIR_RUN/pip-cache" sfw "$TMPDIR_RUN/venv/bin/python" -m pip install '.[dev]'
+PYTHONPATH= "$TMPDIR_RUN/venv/bin/python" -m pytest -q
 rm -rf "$TMPDIR_RUN"
 ```
 

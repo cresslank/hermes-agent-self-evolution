@@ -25,6 +25,8 @@ class ConstraintResult:
 class ConstraintValidator:
     """Validates evolved artifacts against hard constraints."""
 
+    SUPPORTED_ARTIFACT_TYPES = {"skill"}
+
     def __init__(self, config: EvolutionConfig):
         self.config = config
 
@@ -35,6 +37,9 @@ class ConstraintValidator:
         baseline_text: Optional[str] = None,
     ) -> list[ConstraintResult]:
         """Run all applicable constraints. Returns list of results."""
+        if artifact_type not in self.SUPPORTED_ARTIFACT_TYPES:
+            return [self._unsupported_artifact_type(artifact_type)]
+
         results = []
 
         # 1. Size limits
@@ -119,12 +124,8 @@ class ConstraintValidator:
         size = len(text)
         if artifact_type == "skill":
             limit = self.config.max_skill_size
-        elif artifact_type == "tool_description":
-            limit = self.config.max_tool_desc_size
-        elif artifact_type == "param_description":
-            limit = self.config.max_param_desc_size
         else:
-            limit = self.config.max_skill_size  # Default
+            return self._unsupported_artifact_type(artifact_type)
 
         if size <= limit:
             return ConstraintResult(
@@ -138,6 +139,13 @@ class ConstraintValidator:
                 constraint_name="size_limit",
                 message=f"Size exceeded: {size}/{limit} chars ({size - limit} over)",
             )
+
+    def _unsupported_artifact_type(self, artifact_type: str) -> ConstraintResult:
+        return ConstraintResult(
+            passed=False,
+            constraint_name="artifact_type",
+            message=f"Unsupported artifact type: {artifact_type}. This harness only supports skill candidates.",
+        )
 
     def _check_growth(self, text: str, baseline: str, artifact_type: str) -> ConstraintResult:
         growth = (len(text) - len(baseline)) / max(1, len(baseline))
